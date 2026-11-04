@@ -7,6 +7,27 @@ vi.mock('@fastify/rate-limit', () => ({
   __esModule: true,
 }));
 
+// Hashing takes long enough, at different lengths, that requests would otherwise reach
+// their transactions one at a time and never race. This holds them until all have arrived.
+const hashBarrier = vi.hoisted(() => ({ expected: 0, waiting: [] as Array<() => void> }));
+
+vi.mock('../utils/password.js', async (original) => {
+  const actual = await original<typeof import('../utils/password.js')>();
+  return {
+    ...actual,
+    hashPassword: async (password: string) => {
+      const hash = await actual.hashPassword(password);
+      if (hashBarrier.expected > 0) {
+        await new Promise<void>((release) => {
+          hashBarrier.waiting.push(release);
+          if (hashBarrier.waiting.length === hashBarrier.expected) hashBarrier.waiting.forEach((go) => go());
+        });
+      }
+      return hash;
+    },
+  };
+});
+
 import { buildApp } from '../index.js';
 import { closeDatabase, db } from '../db/connection.js';
 import { closeRedis, redis } from '../db/redis.js';
@@ -45,14 +66,17 @@ describe('first-run setup', () => {
   });
 
   it('creates one admin when several setups run at once', async () => {
-    // Each request passes the "no users yet" check before any of them has hashed its
-    // password, so only the lock in the transaction can stop a second admin.
+    // Every request has passed the "no users yet" check and they all start their
+    // transactions together, so only the lock in there can stop a second admin.
+    hashBarrier.expected = 4;
     const responses = await Promise.all([
       setupRequest('first-a@test.local'),
       setupRequest('first-b@test.local'),
       setupRequest('first-c@test.local'),
       setupRequest('first-d@test.local'),
     ]);
+
+    hashBarrier.expected = 0;
 
     expect(responses.map((res) => res.statusCode).sort()).toEqual([200, 400, 400, 400]);
     const winner = responses.find((res) => res.statusCode === 200)!.json();

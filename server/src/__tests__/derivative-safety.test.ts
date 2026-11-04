@@ -158,10 +158,16 @@ describe('an applicability rule', () => {
     expect(await derivativeOf(fails)).toBeUndefined();
     expect((await derivativeOf(errors)).value).toBe('wobbly-one');
 
+    // While its rule can't run the word is held back, so a new builder doesn't reach it either.
+    await setBuilder(suffixBuilder('-two'));
+    expect((await derivativeOf(passes)).value).toBe('match-two');
+    expect((await derivativeOf(errors)).value).toBe('wobbly-one');
+
     // Applicable again: the automatic value comes back.
     const unlinked = await api('DELETE', `/derivative-types/${typeId}/applicability-rules/${link.id}`);
     expect(unlinked.regeneration.status).toBe('completed');
-    expect((await derivativeOf(fails)).value).toBe('nope-one');
+    expect((await derivativeOf(fails)).value).toBe('nope-two');
+    expect((await derivativeOf(errors)).value).toBe('wobbly-two');
   });
 });
 
