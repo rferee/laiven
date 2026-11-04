@@ -71,7 +71,7 @@ export const users = pgTable('users', {
   id: uuid('id').primaryKey().defaultRandom(),
   // Stored normalized (trimmed, lowercase). Unique among active users only, so a
   // deactivated user's address can be used again.
-  email: varchar('email', { length: 600 }).notNull(),
+  email: text('email').notNull(),
   displayName: varchar('display_name', { length: 255 }).notNull(),
   passwordHash: varchar('password_hash', { length: 255 }).notNull(),
   role: userRoleEnum('role').notNull().default('user'),

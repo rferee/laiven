@@ -8,7 +8,7 @@ import { generateApiKey } from '../../utils/api-key.js';
 import { ApiError, badRequest, forbidden, notFound, unauthorized } from '../../utils/errors.js';
 import { hashPassword, passwordSchema, verifyPassword } from '../../utils/password.js';
 import { credentialRateLimit, interactiveRateLimit } from '../../utils/rate-limit.js';
-import { emailSchema, MAX_EMAIL_LENGTH, normalizeEmail, toPublicUser } from '../../utils/users.js';
+import { emailFits, emailSchema, normalizeEmail, toPublicUser } from '../../utils/users.js';
 import { idParams, requiredString, uuid } from '../../utils/validation.js';
 import { clearLoginAttempts, reserveLoginAttempt } from './login-throttle.js';
 
@@ -25,7 +25,7 @@ const setupBody = z.object({
 // address is set, and older accounts may predate them.
 const loginBody = z.object({
   email: z.string({ required_error: 'Email is required', invalid_type_error: 'Email must be a string' })
-    .max(MAX_EMAIL_LENGTH, 'Email is too long').transform(normalizeEmail),
+    .refine(emailFits, 'Email is too long').transform(normalizeEmail),
   password: z.string({ required_error: 'Password is required', invalid_type_error: 'Password must be a string' })
     .max(1024, 'Password is too long'),
 });

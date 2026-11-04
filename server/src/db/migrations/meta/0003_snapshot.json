@@ -1142,7 +1142,7 @@
         },
         "email": {
           "name": "email",
-          "type": "varchar(600)",
+          "type": "text",
           "primaryKey": false,
           "notNull": true
         },

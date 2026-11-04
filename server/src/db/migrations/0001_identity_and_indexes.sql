@@ -1,8 +1,9 @@
 ALTER TABLE "users" DROP CONSTRAINT "users_email_unique";--> statement-breakpoint
--- Room for what the repair below writes: lowercasing can double the length of the 255
--- characters rc2 allowed (U+0130 under ICU), and a renamed account keeps its whole address
--- behind a 50-character prefix. The application accepts the same length.
-ALTER TABLE "users" ALTER COLUMN "email" SET DATA TYPE varchar(600);--> statement-breakpoint
+-- The repair below can write more than rc2's 255 characters: how far lowercasing lengthens
+-- text depends on the database's locale (Lithuanian ICU triples U+00CC), and a renamed
+-- account keeps its whole address behind a prefix. The column has no limit to run into.
+-- The application limits what it accepts, to what the unique index on it can hold.
+ALTER TABLE "users" ALTER COLUMN "email" SET DATA TYPE text;--> statement-breakpoint
 -- Emails become case-insensitive. Active accounts that differ only by case or
 -- surrounding whitespace cannot share the new unique index, and merging accounts
 -- is not safe to do automatically. The instance admin (then the oldest account)

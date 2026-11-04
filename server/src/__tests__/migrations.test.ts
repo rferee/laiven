@@ -30,9 +30,9 @@ const admin = postgres(suiteUrl, quiet);
 let sql: Sql | undefined;
 
 /** A fresh database at migration 0000, with its history as rc2 wrote it or none as push left it. */
-async function createRc2Database(kind: 'migrated' | 'pushed'): Promise<Sql> {
+async function createRc2Database(kind: 'migrated' | 'pushed', options = ''): Promise<Sql> {
   await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
-  await admin.unsafe(`CREATE DATABASE "${databaseName}"`);
+  await admin.unsafe(`CREATE DATABASE "${databaseName}" ${options}`);
   sql = postgres(siblingUrl(), quiet);
 
   const first = readFileSync(resolve(migrationsFolder, '0000_thick_ghost_rider.sql'), 'utf8');
@@ -381,6 +381,24 @@ describe('upgrading a 0.92.0-rc2 database', () => {
       const [row] = await db.unsafe(`SELECT "${column}" AS key FROM "${table}" WHERE id = $1`, [id]);
       expect(row.key).toBe(expected);
     }
+  });
+
+  it('lowercases any stored address under the locale that lengthens it most', async () => {
+    const db = await createRc2Database('migrated', `LOCALE_PROVIDER icu ICU_LOCALE 'lt' TEMPLATE template0`);
+    const address = `${'\u00CC'.repeat(243)}@example.org`;
+    const addAccount = async (email: string, age: string) => (await db`
+      INSERT INTO users (email, display_name, password_hash, created_at)
+      VALUES (${email}, 'Twin', 'hash', now() - ${age}::interval) RETURNING id`)[0].id as string;
+    const kept = await addAccount(address, '9 days');
+    const renamed = await addAccount(address.replace('example', 'EXAMPLE'), '1 day');
+
+    await migrate();
+
+    const lowered = `${'i\u0307\u0300'.repeat(243)}@example.org`;
+    const emailOf = async (id: string) => (await db`SELECT email FROM users WHERE id = ${id}`)[0].email as string;
+    expect(await emailOf(kept)).toBe(lowered);
+    expect(await emailOf(renamed)).toBe(`duplicate-${renamed}-0-${lowered}`);
+    expect(emailSchema.parse(await emailOf(renamed))).toBe(await emailOf(renamed));
   });
 
   it('stops with nothing changed on a pushed schema that matches no migration', async () => {

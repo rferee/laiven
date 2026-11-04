@@ -3,8 +3,15 @@ import type { users } from '../db/schema/index.js';
 
 const EMAIL_FORMAT = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-/** The column's length, which fits every address migration 0001 kept or renamed. */
-export const MAX_EMAIL_LENGTH = 600;
+/**
+ * What the unique index on addresses can hold, well above every address migration 0001
+ * kept or renamed (at most 5 bytes for each of rc2's 255 characters, and a prefix).
+ */
+const MAX_EMAIL_BYTES = 2000;
+
+export function emailFits(email: string): boolean {
+  return Buffer.byteLength(email) <= MAX_EMAIL_BYTES;
+}
 
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
@@ -15,8 +22,8 @@ export const emailSchema = z.string({ required_error: 'Email is required', inval
   .transform(normalizeEmail)
   .pipe(z.string()
     .min(1, 'Email is required')
-    .max(MAX_EMAIL_LENGTH, `Email must be at most ${MAX_EMAIL_LENGTH} characters`)
-    .regex(EMAIL_FORMAT, 'Invalid email format'));
+    .regex(EMAIL_FORMAT, 'Invalid email format')
+    .refine(emailFits, 'Email is too long'));
 
 /** The only representation of a user that leaves the server. */
 export function toPublicUser(user: typeof users.$inferSelect) {
