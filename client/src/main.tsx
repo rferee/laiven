@@ -1,6 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { BrowserRouter } from 'react-router-dom';
+import { createBrowserRouter, RouterProvider } from 'react-router-dom';
 import { MantineProvider, createTheme, type MantineColorsTuple } from '@mantine/core';
 import { Notifications } from '@mantine/notifications';
 import { ModalsProvider } from '@mantine/modals';
@@ -125,15 +125,18 @@ const queryClient = new QueryClient({
   },
 });
 
+// App keeps its own <Routes>. A data router is what lets a page ask before leaving (useBlocker).
+const router = createBrowserRouter([{ path: '*', element: <App /> }], {
+  basename: BASE_PATH || undefined,
+});
+
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
       <MantineProvider theme={theme} defaultColorScheme="dark">
         <ModalsProvider>
           <Notifications position="top-right" />
-          <BrowserRouter basename={BASE_PATH || undefined}>
-            <App />
-          </BrowserRouter>
+          <RouterProvider router={router} />
         </ModalsProvider>
       </MantineProvider>
     </QueryClientProvider>

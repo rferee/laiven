@@ -181,7 +181,9 @@ function typedValue(target: ConditionTarget, value: unknown): SQL {
       if (value !== true && value !== false && value !== 'true' && value !== 'false') {
         throw badRequest(`${target.label} needs true or false`);
       }
-      return sql`${String(value)}::boolean`;
+      // A literal: the driver turns any boolean parameter that isn't `true` itself, the
+      // text 'true' included, into false.
+      return value === true || value === 'true' ? sql`true` : sql`false`;
     default:
       if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
         throw badRequest(`${target.label} needs a text value`);

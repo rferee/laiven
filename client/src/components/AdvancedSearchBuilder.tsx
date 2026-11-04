@@ -71,6 +71,8 @@ const INTEGER_OPERATORS = [
 
 const BOOLEAN_OPERATORS = [
   { value: 'equals', label: 'equals' },
+  { value: 'is_empty', label: 'is not set' },
+  { value: 'is_not_empty', label: 'is set' },
 ];
 
 const RELATION_OPERATORS = [
@@ -623,12 +625,8 @@ function buildCondition(
   if (attr.type === 'integer' || NUMBER_OPERATORS.has(operator)) {
     return isNumber(value) ? { ...base, value } : null;
   }
-  if (attr.type === 'boolean') {
-    // The word editor shows a boolean that was never set as No, so False finds those too.
-    return value === true
-      ? { ...base, value: true }
-      : { logic: 'OR', children: [{ ...base, value: false }, { ...base, operator: 'is_empty' }] };
-  }
+  // False finds a stored No, not a boolean that was never set: "is not set" finds those.
+  if (attr.type === 'boolean') return { ...base, value: value === true };
   return isFilledIn(value) ? { ...base, value } : null;
 }
 

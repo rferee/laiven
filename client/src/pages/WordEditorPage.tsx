@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { useLocation, useParams, useNavigate } from 'react-router-dom';
+import { useBlocker, useLocation, useParams, useNavigate, type BlockerFunction } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ActionIcon,
@@ -15,9 +15,9 @@ import {
   Loader,
   NumberInput,
   Paper,
+  SegmentedControl,
   Select,
   Stack,
-  Switch,
   Table,
   Text,
   TextInput,
@@ -254,13 +254,20 @@ function AttributeField({
                 {description}
               </Text>
             )}
-            <Switch
-              checked={value === true}
-              onChange={(e) =>
-                onChange(attribute.identifier, e.currentTarget.checked)
+            {/* Never set is its own state: only a choice made here is stored. */}
+            <SegmentedControl
+              size="xs"
+              aria-label={attribute.name}
+              data={[
+                { label: 'Not set', value: 'unset' },
+                { label: 'No', value: 'false' },
+                { label: 'Yes', value: 'true' },
+              ]}
+              value={value === true ? 'true' : value === false ? 'false' : 'unset'}
+              onChange={(choice) =>
+                onChange(attribute.identifier, choice === 'unset' ? null : choice === 'true')
               }
               disabled={disabled}
-              label={value === true ? 'Yes' : 'No'}
             />
             {error && (
               <Text size="xs" c="red" mt={2}>
@@ -626,7 +633,8 @@ interface VersionDiffProps {
   derivativeTypes: DerivativeType[];
 }
 
-type DiffStatus = 'added' | 'removed' | 'changed' | 'unchanged';
+// Pending: fewer than two versions are here yet, so there's nothing to compare.
+type DiffStatus = 'added' | 'removed' | 'changed' | 'unchanged' | 'pending';
 
 interface DiffFieldRow {
   key: string;
@@ -711,6 +719,7 @@ function DiffValueContent({ value }: { value: unknown }) {
 }
 
 function StatusBadge({ status }: { status: DiffStatus }) {
+  if (status === 'pending') return null;
   if (status === 'added') {
     return (
       <Badge
@@ -770,6 +779,7 @@ function VersionDiff({
     // feels more natural than anchoring the lone selection on the right.
     beforeVersion = leftVersion ?? rightVersion;
   }
+  const comparing = !!beforeVersion && !!afterVersion;
 
   const beforeSnap: WordSnapshot = beforeVersion?.snapshot ?? {};
   const afterSnap: WordSnapshot = afterVersion?.snapshot ?? {};
@@ -807,7 +817,9 @@ function VersionDiff({
     const label = attr?.name ?? key;
 
     let status: DiffStatus;
-    if (valuesEqual(beforeVal, afterVal)) {
+    if (!comparing) {
+      status = 'pending';
+    } else if (valuesEqual(beforeVal, afterVal)) {
       status = 'unchanged';
     } else if (isEmptyValue(beforeVal) && !isEmptyValue(afterVal)) {
       status = 'added';
@@ -860,7 +872,9 @@ function VersionDiff({
     const dtName = derivativeTypes.find((dt) => dt.id === dtId)?.name ?? DELETED_TYPE_LABEL;
 
     let status: DiffStatus;
-    if (valuesEqual(beforeVal, afterVal)) {
+    if (!comparing) {
+      status = 'pending';
+    } else if (valuesEqual(beforeVal, afterVal)) {
       status = 'unchanged';
     } else if (!before || isEmptyValue(beforeVal)) {
       status = 'added';
@@ -880,8 +894,8 @@ function VersionDiff({
     });
   }
 
-  const changedCount = rows.filter((r) => r.status !== 'unchanged').length;
-  const unchangedCount = rows.length - changedCount;
+  const unchangedCount = rows.filter((r) => r.status === 'unchanged').length;
+  const changedCount = rows.length - unchangedCount;
 
   const beforeLabel = beforeVersion ? `v${beforeVersion.versionNumber}` : '—';
   const afterLabel = afterVersion ? `v${afterVersion.versionNumber}` : '—';
@@ -903,9 +917,11 @@ function VersionDiff({
             {afterLabel}
           </Badge>
         </Group>
-        <Badge variant="outline" color={changedCount > 0 ? 'blue' : 'gray'}>
-          {changedCount} {changedCount === 1 ? 'change' : 'changes'}
-        </Badge>
+        {comparing && (
+          <Badge variant="outline" color={changedCount > 0 ? 'blue' : 'gray'}>
+            {changedCount} {changedCount === 1 ? 'change' : 'changes'}
+          </Badge>
+        )}
       </Group>
 
       <Table striped highlightOnHover withTableBorder={false} verticalSpacing="xs">
@@ -925,6 +941,7 @@ function VersionDiff({
         <Table.Tbody>
           {rows.map((row) => {
             const isUnchanged = row.status === 'unchanged';
+            const isPlain = isUnchanged || row.status === 'pending';
             return (
               <Table.Tr
                 key={row.key}
@@ -938,7 +955,7 @@ function VersionDiff({
                 <Table.Td
                   style={{
                     backgroundColor: diffCellBackground(
-                      isUnchanged || row.status === 'added' ? 'neutral' : 'before',
+                      isPlain || row.status === 'added' ? 'neutral' : 'before',
                     ),
                   }}
                 >
@@ -952,7 +969,7 @@ function VersionDiff({
                 <Table.Td
                   style={{
                     backgroundColor: diffCellBackground(
-                      isUnchanged || row.status === 'removed' ? 'neutral' : 'after',
+                      isPlain || row.status === 'removed' ? 'neutral' : 'after',
                     ),
                   }}
                 >
@@ -970,7 +987,9 @@ function VersionDiff({
       <Divider my="sm" />
       <Group justify="space-between" align="center">
         <Text size="xs" c="dimmed">
-          {unchangedCount} field{unchangedCount === 1 ? '' : 's'} unchanged
+          {comparing
+            ? `${unchangedCount} field${unchangedCount === 1 ? '' : 's'} unchanged`
+            : 'Nothing to compare yet.'}
         </Text>
         <Text size="xs" c="dimmed">
           Metadata fields (id, timestamps, authors) are not shown.
@@ -1337,18 +1356,6 @@ export default function WordEditorPage() {
     }
   }, [wordErrorUpdatedAt]);
 
-  // An unset switch reads No, so No is what it means when validating and saving.
-  const submittedValues = useMemo(() => {
-    const values = { ...attributeValues };
-    for (const attr of attributes) {
-      if (attr.type === 'boolean' && values[attr.identifier] == null) {
-        values[attr.identifier] = false;
-      }
-    }
-    return values;
-  }, [attributeValues, attributes]);
-
-
   // Live validation: debounce 300ms, cancel previous request via AbortController,
   // and discard stale responses via a monotonic request counter.
   useEffect(() => {
@@ -1364,7 +1371,7 @@ export default function WordEditorPage() {
       validateWordLive(
         projectId,
         {
-          attributeValues: submittedValues,
+          attributeValues,
           ...(isNew ? {} : { excludeWordId: wordId }),
         },
         controller.signal,
@@ -1372,7 +1379,7 @@ export default function WordEditorPage() {
         .then((result) => {
           if (requestId === liveValidationRequestIdRef.current) {
             setLiveValidation(result);
-            setValidatedValues(submittedValues);
+            setValidatedValues(attributeValues);
             setValidationFailed(false);
           }
         })
@@ -1390,7 +1397,7 @@ export default function WordEditorPage() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [projectId, wordId, isNew, submittedValues, formInitialised, attributesData, validationRetries]);
+  }, [projectId, wordId, isNew, attributeValues, formInitialised, attributesData, validationRetries]);
 
   // Build a lookup from attribute id → identifier so we can map server
   // attribute-level errors back to our form's identifier-keyed field state.
@@ -1476,6 +1483,9 @@ export default function WordEditorPage() {
     return out;
   }, [displayedWarnings, touchedFields, hasAttemptedSubmit]);
 
+  // Set just before a navigation the page makes itself, as the word is saved or gone.
+  const leavingRef = useRef(false);
+
   const saveMutation = useMutation({
     mutationFn: ({ values }: { values: Record<string, unknown>; draftVersion: number }) => {
       if (isNew) {
@@ -1532,6 +1542,7 @@ export default function WordEditorPage() {
 
       if (isNew) {
         formWordIdRef.current = word.id;
+        leavingRef.current = true;
         navigate(`/projects/${projectId}/words/${word.id}`, {
           replace: true,
           state: location.state,
@@ -1593,6 +1604,7 @@ export default function WordEditorPage() {
         icon: <IconCheck size={16} />,
       });
       void invalidateWordLists(queryClient, projectId!);
+      leavingRef.current = true;
       navigate(listPath, { replace: true });
       queryClient.removeQueries({ queryKey: ['word', projectId, wordId] });
     },
@@ -1662,14 +1674,14 @@ export default function WordEditorPage() {
 
   // Whether what's being typed differs from what's stored. Typing a change and
   // taking it back again leaves nothing to save.
-  const hasChanges = useMemo(() => {
-    if (isNew) return true;
-    if (!formDirty || !wordData) return false;
+  const hasUnsavedEdits = useMemo(() => {
+    if (!formDirty || (!isNew && !wordData)) return false;
     return attributes.some(
       (attr) =>
-        !sameStoredValue(attributeValues[attr.identifier], wordData.attributeValues?.[attr.identifier]),
+        !sameStoredValue(attributeValues[attr.identifier], wordData?.attributeValues?.[attr.identifier]),
     );
   }, [isNew, formDirty, wordData, attributes, attributeValues]);
+  const hasChanges = isNew || hasUnsavedEdits;
 
   // The one test for saving, shared by the button and the shortcut. Until the word
   // and its attributes are here the form is empty, and a save would blank the word.
@@ -1688,8 +1700,8 @@ export default function WordEditorPage() {
   const handleSave = useCallback(() => {
     if (!canSave) return;
     setHasAttemptedSubmit(true);
-    saveMutation.mutate({ values: submittedValues, draftVersion: draftVersionRef.current });
-  }, [canSave, saveMutation, submittedValues]);
+    saveMutation.mutate({ values: attributeValues, draftVersion: draftVersionRef.current });
+  }, [canSave, saveMutation, attributeValues]);
 
   // Keyboard shortcut: Cmd+S / Ctrl+S saves the word. The physical key stands in
   // for layouts whose S key doesn't type a Latin letter, such as Cyrillic ones.
@@ -1708,6 +1720,53 @@ export default function WordEditorPage() {
     };
   }, [handleSave]);
 
+  // Leaving with unsaved edits asks first: reload and tab close through the browser,
+  // links and the browser's Back through the router.
+  useEffect(() => {
+    if (!hasUnsavedEdits) return undefined;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasUnsavedEdits]);
+
+  const shouldBlockLeaving = useCallback<BlockerFunction>(
+    ({ currentLocation, nextLocation }) =>
+      hasUnsavedEdits &&
+      !leavingRef.current &&
+      currentLocation.pathname !== nextLocation.pathname,
+    [hasUnsavedEdits],
+  );
+  const leaveBlocker = useBlocker(shouldBlockLeaving);
+
+  useEffect(() => {
+    leavingRef.current = false;
+  }, [location.key]);
+
+  useEffect(() => {
+    if (leaveBlocker.state !== 'blocked') return;
+    let leaving = false;
+    modals.openConfirmModal({
+      title: 'Discard unsaved changes?',
+      centered: true,
+      children: (
+        <Text size="sm">Your edits to this word have not been saved.</Text>
+      ),
+      labels: { confirm: 'Discard', cancel: 'Keep Editing' },
+      confirmProps: { color: 'red' },
+      onConfirm: () => {
+        leaving = true;
+        leaveBlocker.proceed();
+      },
+      onClose: () => {
+        if (!leaving) leaveBlocker.reset();
+      },
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leaveBlocker.state]);
+
   // Someone else saved this word first. The draft is safe, and the choice is theirs.
   const handleLoadLatest = async () => {
     const { isError } = await refetchWord();
@@ -1725,7 +1784,7 @@ export default function WordEditorPage() {
     baseRevisionRef.current = data.revision;
     setSaveConflict(false);
     setHasAttemptedSubmit(true);
-    saveMutation.mutate({ values: submittedValues, draftVersion: draftVersionRef.current });
+    saveMutation.mutate({ values: attributeValues, draftVersion: draftVersionRef.current });
   };
 
   const handleDelete = () => {
@@ -2025,7 +2084,7 @@ export default function WordEditorPage() {
                   <ValidationPanel
                     liveValidation={liveValidation}
                     failed={validationFailed}
-                    checking={!validationFailed && validatedValues !== submittedValues}
+                    checking={!validationFailed && validatedValues !== attributeValues}
                     notApplicable={viewingHistory}
                     onRetry={() => setValidationRetries((n) => n + 1)}
                     onNavigateRule={(ruleId) =>
@@ -2074,7 +2133,7 @@ export default function WordEditorPage() {
                           <Alert
                             color="sunset"
                             icon={<IconAlertTriangle size={16} />}
-                            title="Some derivatives were left as they were"
+                            title="Some derivatives need attention"
                             p="xs"
                           >
                             <Stack gap={4}>

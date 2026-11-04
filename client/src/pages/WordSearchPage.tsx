@@ -66,7 +66,9 @@ interface SortState {
   order: 'asc' | 'desc';
 }
 
-const PAGE_SIZE_OPTIONS = ['25', '50', '100', '250', '500'];
+// The server's most per request. It trims anything larger without saying so, and the
+// page numbers would then skip words.
+const PAGE_SIZE_OPTIONS = ['25', '50', '100'];
 const DEFAULT_PAGE_SIZE = 100;
 const DELETE_CONCURRENCY = 5;
 // Proxies refuse very long request lines, and a reload would hit that limit.
@@ -126,6 +128,13 @@ function writeStored(storage: () => Storage, key: string, value: string | null) 
   } catch {
     // See above.
   }
+}
+
+function selectedOffPageNote(count: number): string {
+  if (count === 0) return 'All of them are on this page.';
+  return count === 1
+    ? '1 of them is not on this page, so you can\'t see it right now.'
+    : `${count} of them are not on this page, so you can't see them right now.`;
 }
 
 const local = () => window.localStorage;
@@ -293,11 +302,27 @@ export default function WordSearchPage() {
     if (saved > 0) window.scrollTo(0, saved);
   }, [displayedItems.length, scrollKey]);
 
-  // A selection belongs to the rows it was made on, so it ends with the page or search.
-  const searchKey = JSON.stringify([searchQueryPayload, page, pageSize]);
+  // A selection spans pages, sort orders and page sizes: those show the same words. Another
+  // search may not include the words picked in this one, and the server can't say which
+  // do, so it ends the selection. Nothing can be deleted from a list that isn't showing.
+  const selectionScope = JSON.stringify([
+    projectId,
+    searchQueryPayload.text ?? null,
+    searchQueryPayload.conditions ?? null,
+  ]);
+  const selectionScopeRef = useRef(selectionScope);
   useEffect(() => {
+    if (selectionScopeRef.current === selectionScope) return;
+    selectionScopeRef.current = selectionScope;
+    if (selectedIds.size === 0) return;
     setSelectedIds(new Set());
-  }, [searchKey]);
+    notifications.show({
+      title: 'Selection cleared',
+      message: `The search changed, so the ${selectedIds.size} selected word${selectedIds.size !== 1 ? 's were' : ' was'} deselected. Nothing was deleted.`,
+      color: 'blue',
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectionScope]);
 
   // If the current page is now past the last one (e.g. after deletes shrunk the total),
   // step back to a valid page. keepPreviousData prevents an empty flash meanwhile.
@@ -308,32 +333,35 @@ export default function WordSearchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, isPlaceholderData, page, totalPages]);
 
-  // Only rows on screen count: a word can leave the list while it's selected.
-  const selectedItems = useMemo(
-    () => displayedItems.filter((item) => selectedIds.has(item.id)),
+  const selectedOnPage = useMemo(
+    () => displayedItems.filter((item) => selectedIds.has(item.id)).length,
     [displayedItems, selectedIds],
   );
+  const selectedOffPage = selectedIds.size - selectedOnPage;
 
   // Bulk delete
   const deleteWords = useCallback(async (ids: string[]) => {
     setBulkDeleting(true);
-    const failed: string[] = [];
-    let deleted = 0;
+    const scope = selectionScopeRef.current;
+    const deleted: string[] = [];
     let firstError: unknown;
+    let rateLimited = false;
     let nextIndex = 0;
 
     const worker = async () => {
-      while (nextIndex < ids.length) {
+      // Past the rate limit every further request would be refused too.
+      while (nextIndex < ids.length && !rateLimited) {
         const id = ids[nextIndex++];
         try {
           await deleteWord(projectId!, id);
-          deleted += 1;
+          deleted.push(id);
         } catch (err) {
+          const status = getApiErrorStatus(err);
           // Someone got there first, which is what was asked for.
-          if (getApiErrorStatus(err) === 404) {
-            deleted += 1;
+          if (status === 404) {
+            deleted.push(id);
           } else {
-            failed.push(id);
+            rateLimited ||= status === 429;
             firstError ??= err;
           }
         }
@@ -341,45 +369,57 @@ export default function WordSearchPage() {
     };
     await Promise.all(Array.from({ length: Math.min(DELETE_CONCURRENCY, ids.length) }, worker));
 
-    for (const id of ids) {
-      if (!failed.includes(id)) {
-        queryClient.removeQueries({ queryKey: ['word', projectId, id] });
-      }
+    for (const id of deleted) {
+      queryClient.removeQueries({ queryKey: ['word', projectId, id] });
     }
     await invalidateWordLists(queryClient, projectId!);
 
-    setSelectedIds(new Set(failed));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of deleted) next.delete(id);
+      return next;
+    });
     setBulkDeleting(false);
 
-    if (failed.length === 0) {
+    const count = deleted.length;
+    const remaining = ids.length - count;
+    if (remaining === 0) {
       notifications.show({
         title: 'Deleted',
-        message: `${deleted} word${deleted !== 1 ? 's' : ''} deleted successfully.`,
+        message: `${count} word${count !== 1 ? 's' : ''} deleted successfully.`,
         color: 'green',
         icon: <IconCheck size={16} />,
       });
     } else {
+      const stillSelected = selectionScopeRef.current === scope ? ' and still selected' : '';
       notifications.show({
-        title: deleted > 0 ? 'Some words were not deleted' : 'Error',
-        message: `${deleted} deleted, ${failed.length} failed and still selected. ${getApiErrorMessage(firstError, 'Please try again.')}`,
+        title: count > 0 ? 'Some words were not deleted' : 'Error',
+        message: `${count} deleted, ${remaining} not deleted${stillSelected}. ${getApiErrorMessage(firstError, 'Please try again.')}`,
         color: 'red',
       });
     }
   }, [projectId, queryClient]);
 
   const handleBulkDelete = () => {
-    const ids = selectedItems.map((item) => item.id);
+    const ids = [...selectedIds];
     if (ids.length === 0) return;
+    const plural = ids.length > 1 ? 's' : '';
 
     modals.openConfirmModal({
       title: 'Delete Selected Words',
       centered: true,
       children: (
-        <Text size="sm">
-          Are you sure you want to delete {ids.length} word{ids.length > 1 ? 's' : ''}? This action cannot be easily undone.
-        </Text>
+        <Stack gap="xs">
+          <Text size="sm">
+            Are you sure you want to delete {ids.length} word{plural}? {ids.length > 1 ? 'They' : 'It'} will
+            disappear from the project, and the app has no way to bring {ids.length > 1 ? 'them' : 'it'} back.
+          </Text>
+          <Text size="sm" fw={600} c={selectedOffPage > 0 ? 'red' : undefined}>
+            {selectedOffPageNote(selectedOffPage)}
+          </Text>
+        </Stack>
       ),
-      labels: { confirm: 'Delete', cancel: 'Cancel' },
+      labels: { confirm: `Delete ${ids.length} Word${plural}`, cancel: 'Cancel' },
       confirmProps: { color: 'red' },
       onConfirm: () => {
         void deleteWords(ids);
@@ -398,11 +438,16 @@ export default function WordSearchPage() {
   };
 
   const toggleSelectAll = () => {
-    if (selectedItems.length === displayedItems.length && displayedItems.length > 0) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(displayedItems.map((i) => i.id)));
-    }
+    // This page's rows only: what's selected on other pages stays as it is.
+    const allOnPage = displayedItems.length > 0 && selectedOnPage === displayedItems.length;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const item of displayedItems) {
+        if (allOnPage) next.delete(item.id);
+        else next.add(item.id);
+      }
+      return next;
+    });
   };
 
   const toggleSelect = (id: string) => {
@@ -481,8 +526,8 @@ export default function WordSearchPage() {
     );
   }
 
-  const allSelected = displayedItems.length > 0 && selectedItems.length === displayedItems.length;
-  const someSelected = selectedItems.length > 0 && selectedItems.length < displayedItems.length;
+  const allSelected = displayedItems.length > 0 && selectedOnPage === displayedItems.length;
+  const someSelected = selectedOnPage > 0 && selectedOnPage < displayedItems.length;
 
   return (
     <Stack gap="lg">
@@ -582,8 +627,9 @@ export default function WordSearchPage() {
       </Collapse>
 
       <BulkSelectionToolbar
-        count={selectedItems.length}
+        count={selectedIds.size}
         noun="word"
+        note={`(${selectedOffPage > 0 ? selectedOffPage : 'none'} off this page)`}
         onClear={() => setSelectedIds(new Set())}
         clearDisabled={bulkDeleting}
         actions={[
@@ -636,6 +682,7 @@ export default function WordSearchPage() {
                       indeterminate={someSelected}
                       onChange={toggleSelectAll}
                       size="sm"
+                      aria-label="Select all words on this page"
                     />
                   </Table.Th>
                   {derivativeTypes.length > 0 && (
@@ -689,6 +736,7 @@ export default function WordSearchPage() {
                             checked={selectedIds.has(item.id)}
                             onChange={() => toggleSelect(item.id)}
                             size="sm"
+                            aria-label="Select word"
                           />
                         </Table.Td>
                         {derivativeTypes.length > 0 && (
