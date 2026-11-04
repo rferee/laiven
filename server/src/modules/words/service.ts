@@ -840,7 +840,14 @@ export async function loadGenerationConfig(executor: DbExecutor, projectId: stri
     if (dependsOn) reads.get(dep.derivativeTypeId)?.add(dependsOn.identifier);
   }
 
-  const { sorted, unordered } = topologicalSortDerivatives(liveTypes, deps);
+  // A graph reading a derivative needs it computed first, declared or not.
+  const typeByIdentifier = new Map(liveTypes.map((type) => [type.identifier, type]));
+  const readEdges = [...reads].flatMap(([derivativeTypeId, identifiers]) => [...identifiers].flatMap((identifier) => {
+    const dependsOn = typeByIdentifier.get(identifier);
+    return dependsOn && dependsOn.id !== derivativeTypeId ? [{ derivativeTypeId, dependsOnId: dependsOn.id }] : [];
+  }));
+
+  const { sorted, unordered } = topologicalSortDerivatives(liveTypes, [...deps, ...readEdges]);
   return { types: sorted, unordered, applicability, builderGraphs, reads, variables: variablesMap };
 }
 
@@ -853,11 +860,11 @@ export interface StoredDerivative {
   applicable: boolean;
 }
 
-/** A derivative type generation left alone on this word, and why. */
+/** A derivative type generation left alone on this word and why, or a required one left empty. */
 export interface DerivativeIssue {
   derivativeTypeId: string;
   identifier: string;
-  stage: 'applicability' | 'builder' | 'dependency';
+  stage: 'applicability' | 'builder' | 'dependency' | 'required';
   error: string;
 }
 
@@ -869,6 +876,8 @@ export interface ComputedDerivatives {
   issues: DerivativeIssue[];
   /** The rows once the changes are applied. */
   rows: StoredDerivative[];
+  /** Whether any of this shows. Adding or removing an empty automatic row changes no value. */
+  valuesChanged: boolean;
 }
 
 function sameDerivative(a: StoredDerivative, b: StoredDerivative): boolean {
@@ -876,6 +885,14 @@ function sameDerivative(a: StoredDerivative, b: StoredDerivative): boolean {
     && a.autoValue === b.autoValue
     && a.userModified === b.userModified
     && a.applicable === b.applicable;
+}
+
+/** Whether two rows look the same to a reader. No row reads like an empty automatic one. */
+function showsTheSame(a: StoredDerivative | undefined, b: StoredDerivative | undefined): boolean {
+  return (a?.value || null) === (b?.value || null)
+    && (a?.autoValue || null) === (b?.autoValue || null)
+    && (a?.userModified ?? false) === (b?.userModified ?? false)
+    && (a?.applicable ?? true) === (b?.applicable ?? true);
 }
 
 /**
@@ -978,9 +995,21 @@ export function computeWordDerivatives(
       write({ derivativeTypeId: type.id, value: autoValue, autoValue, userModified: false, applicable: true });
       derivativeValues[type.identifier] = autoValue;
     }
+
+    // A warning, not a refusal: a value can only be typed in once the word exists.
+    if (type.required && !derivativeValues[type.identifier]) {
+      issues.push({ derivativeTypeId: type.id, identifier: type.identifier, stage: 'required', error: 'Required, but has no value' });
+    }
   }
 
-  return { upserts, deletes, issues, rows: [...next.values()] };
+  return {
+    upserts,
+    deletes,
+    issues,
+    rows: [...next.values()],
+    valuesChanged: upserts.some((row) => !showsTheSame(stored.get(row.derivativeTypeId), row))
+      || deletes.some((id) => !showsTheSame(stored.get(id), undefined)),
+  };
 }
 
 // A cascade batch can hold words times types rows, and PostgreSQL allows 65,535

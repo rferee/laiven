@@ -17,7 +17,7 @@ export interface DerivativeValue {
 export interface DerivativeIssue {
   derivativeTypeId: string;
   identifier: string;
-  stage: 'applicability' | 'builder' | 'dependency';
+  stage: 'applicability' | 'builder' | 'dependency' | 'required';
   error: string;
 }
 

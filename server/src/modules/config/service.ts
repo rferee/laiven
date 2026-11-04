@@ -48,9 +48,10 @@ export function configTransaction<T>(projectId: string, work: (tx: Transaction) 
  * - variable items, kind or data type changed while a graph reads the variable
  * - variable created, or renamed, under a name graphs already read: they now resolve it
  *
- * Does not regenerate, because generation reads none of it: names, descriptions,
- * display order, a derivative type's `required`, word rules (they run at word save
- * only), and attribute changes. An attribute's type can change only while it holds no
+ * Does not regenerate, because no stored value depends on it: names, descriptions,
+ * display order, a derivative type's `required` (it only adds a warning, the next time
+ * the word is generated), word rules (they run at word save only), and attribute
+ * changes. An attribute's type can change only while it holds no
  * values, its identifier never changes, and a referenced one can't be deleted, so no
  * stored value depends on those. A new attribute holds no values, so graphs that
  * already read its identifier give the same result. Renaming a variable rewrites the

@@ -48,8 +48,9 @@ export interface RegenerationStatus {
   requestedGeneration: number;
   completedGeneration: number;
   wordsProcessed: number;
+  /** Words whose derivatives show differently. Empty rows being added or removed don't count. */
   wordsChanged: number;
-  /** Derivative-on-word cases left untouched because a graph could not be evaluated. */
+  /** Derivative-on-word cases left untouched because a graph could not be evaluated, or required and empty. */
   issueCount: number;
   lastIssue: string | null;
   lastError: string | null;
@@ -165,10 +166,12 @@ async function runBatch(projectId: string, config: GenerationConfig): Promise<Ba
       issueCount += computed.issues.length;
       if (computed.issues[0]) lastIssue = describeIssue(computed.issues[0]);
 
-      // Only a real difference is written and versioned, and a word whose graph
-      // errored has no difference for that type.
+      // Only a real difference is written, and a word whose graph errored has no
+      // difference for that type. Only a difference that shows is versioned and counted.
       if (computed.upserts.length > 0 || computed.deletes.length > 0) {
         changes.push({ wordId: word.id, upserts: computed.upserts, deletes: computed.deletes });
+      }
+      if (computed.valuesChanged) {
         versions.push({ wordId: word.id, snapshot: composeWordSnapshot(word, wordValues, computed.rows) });
       }
 
@@ -242,7 +245,7 @@ async function run(projectId: string): Promise<void> {
     if (state && state.issueCount > 0) {
       log.warn(
         { projectId, issueCount: state.issueCount, lastIssue: state.lastIssue },
-        'Derivative regeneration left some values untouched because a graph could not be evaluated',
+        'Derivative regeneration finished with issues: values left untouched, or required ones empty',
       );
     }
   } catch (err) {
