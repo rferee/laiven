@@ -83,10 +83,26 @@ function regexProblem(pattern: string, flags: string): string | null {
   }
 }
 
-function numberFieldValue(value: unknown): number | '' {
+const WHOLE_NUMBER_TEXT = /^[+-]?\d+$/;
+
+/**
+ * Whether the engine can read this as a literal whole number. Beyond the range a number
+ * holds exactly, it keeps a value as its digits, so those stay text here too.
+ */
+function isWholeLiteral(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isSafeInteger(value);
+  if (typeof value !== 'string' || value.trim() === '') return false;
+  const number = Number(value);
+  return Number.isSafeInteger(number) || (Number.isInteger(number) && WHOLE_NUMBER_TEXT.test(value.trim()));
+}
+
+function numberFieldValue(value: unknown): number | string {
   if (value === null || value === undefined || value === '') return '';
   const number = Number(value);
-  return Number.isFinite(number) ? number : '';
+  if (!Number.isFinite(number)) return '';
+  return typeof value === 'string' && !Number.isSafeInteger(number) && WHOLE_NUMBER_TEXT.test(value.trim())
+    ? value.trim()
+    : number;
 }
 
 /**
@@ -108,7 +124,7 @@ function NumberField({
   error?: string | null;
   allowDecimal?: boolean;
   value: unknown;
-  onCommit: (value: number | undefined) => void;
+  onCommit: (value: number | string | undefined) => void;
 }) {
   const stored = numberFieldValue(value);
   const [text, setText] = useState<number | string>(stored);
@@ -128,7 +144,9 @@ function NumberField({
       value={text}
       onChange={(next) => {
         setText(next);
-        onCommit(typeof next === 'number' ? next : undefined);
+        // The input hands over text past the exact range. A whole number there is kept as digits.
+        const digits = allowDecimal === false && typeof next === 'string' && isWholeLiteral(next);
+        onCommit(typeof next === 'number' || digits ? next : undefined);
       }}
     />
   );
@@ -388,14 +406,11 @@ export function NodeInspector({
           } else if (nextType === 'integer') {
             // The engine reports a value that isn't a whole number, so a bad one is
             // dropped here and the field shows that it needs filling in.
-            const n = Number(currentValue);
             const { [field.key]: _dropped, ...rest } = node.data;
             onUpdateNodeData(node.id, {
               ...rest,
               valueType: nextType,
-              ...(currentValue !== '' && currentValue != null && Number.isInteger(n)
-                ? { [field.key]: n }
-                : {}),
+              ...(isWholeLiteral(currentValue) ? { [field.key]: numberFieldValue(currentValue) } : {}),
             });
           } else {
             updateFields({
@@ -406,7 +421,7 @@ export function NodeInspector({
         };
 
         const integerError =
-          valueType === 'integer' && !Number.isInteger(Number(currentValue ?? NaN))
+          valueType === 'integer' && !isWholeLiteral(currentValue)
             ? 'Enter a whole number: without one this node reports an error.'
             : null;
 

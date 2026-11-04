@@ -108,7 +108,8 @@ function valueProblem(value: string, dataType: Variable['dataType']): string | n
   const stored = storedValue(value, dataType);
   if (!stored && dataType !== 'string') return 'Value is required';
   if (stored.length > MAX_ITEM_LENGTH) return `A value must be at most ${MAX_ITEM_LENGTH} characters`;
-  if (dataType === 'integer' && !(/^[+-]?\d+$/.test(stored) && Number.isSafeInteger(Number(stored)))) {
+  // Digits beyond the range a number holds exactly are fine: the engine keeps them as digits.
+  if (dataType === 'integer' && !(/^[+-]?\d+$/.test(stored) && Number.isInteger(Number(stored)))) {
     return `${quoted(stored)} is not a whole number`;
   }
   if (dataType === 'boolean' && stored !== 'true' && stored !== 'false') {
