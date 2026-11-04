@@ -271,7 +271,7 @@ export function TestPanel({
               icon={result.pass ? <IconCheck size={16} /> : <IconX size={16} />}
               title={result.pass ? 'PASS' : 'FAIL'}
             >
-              {result.message && <Text size="sm">{result.message}</Text>}
+              {!result.pass && result.message && <Text size="sm">{result.message}</Text>}
             </Alert>
           )}
 

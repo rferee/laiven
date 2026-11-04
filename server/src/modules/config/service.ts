@@ -249,12 +249,15 @@ export async function checkGraphForSave(
 /**
  * A required word rule runs on every word save, and one that can't be evaluated blocks
  * them all. So only a graph that can give an answer may hold that position: a return
- * node with its Pass input connected, or a constant, and no return node that would fail
- * for lack of one. Other rules may stay drafts.
+ * node with its Pass input connected, or a constant, no return node that would fail for
+ * lack of one, and no return node that always runs alongside another. Return nodes that
+ * only might run together stay allowed: their conditions can exclude each other in ways
+ * a graph check can't see. Other rules may stay drafts.
  */
 export function assertUsableAsRequiredWordRule(rule: { name: string; graph: unknown }) {
   const result = validateGraph(rule.graph, { kind: 'rule' });
-  const unanswerable = result.warnings.filter((issue) => issue.code === 'missing_terminal' || issue.code === 'unwired_pass');
+  const unanswerable = result.warnings.filter((issue) =>
+    issue.code === 'missing_terminal' || issue.code === 'unwired_pass' || issue.code === 'multiple_terminals');
   const issues = result.valid ? unanswerable : result.errors;
   if (issues.length > 0) {
     throw invalidGraph(

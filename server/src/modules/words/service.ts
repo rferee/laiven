@@ -427,9 +427,11 @@ export async function runWordValidation(
     .orderBy(asc(wordRuleLinks.displayOrder));
 
   const variablesMap = await loadVariablesMap(projectId, executor);
+  const readsDerivatives = linkedRules.some((linked) => derivativesReadBy(linked.ruleGraph as NodeGraph).length > 0);
 
   const context: ExecutionContext = {
     attributeValues: values,
+    derivativeValues: readsDerivatives ? await derivativesAfterSave(executor, projectId, values, excludeWordId) : undefined,
     variables: variablesMap,
   };
 
@@ -1029,6 +1031,29 @@ export async function loadStoredDerivatives(
     .where(inArray(wordDerivatives.wordId, wordIds));
   for (const { wordId, ...row } of rows) {
     result.get(wordId)!.set(row.derivativeTypeId, row);
+  }
+  return result;
+}
+
+/**
+ * The derivative values a word would hold if these attribute values were saved, for
+ * rules that read them. Nothing is written. Only this project's types are read back,
+ * whatever word ID the caller sent.
+ */
+async function derivativesAfterSave(
+  executor: DbExecutor,
+  projectId: string,
+  values: AttributeValues,
+  wordId: string | undefined,
+): Promise<Record<string, string | null>> {
+  const config = await loadGenerationConfig(executor, projectId);
+  const stored = wordId ? (await loadStoredDerivatives(executor, [wordId])).get(wordId)! : new Map<string, StoredDerivative>();
+  const rows = new Map(computeWordDerivatives(config, values, stored).rows.map((row) => [row.derivativeTypeId, row]));
+
+  const result: Record<string, string | null> = {};
+  for (const type of config.types) {
+    const row = rows.get(type.id);
+    if (row?.applicable) result[type.identifier] = row.value;
   }
   return result;
 }

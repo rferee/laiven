@@ -86,7 +86,7 @@ const conditionNodes: NodeDefinition[] = [
     label: 'Is Empty',
     category: 'Condition',
     description:
-      'Returns true if the input is null, undefined, or an empty string. Useful for validation rules that fire when an attribute has not been filled in.',
+      'Returns true if the input is null, undefined, an empty string or an empty list. Useful for validation rules that fire when an attribute has not been filled in.',
     inputs: [{ id: 'input', label: 'Input', type: 'any' }],
     outputs: [{ id: 'output', label: 'Result', type: 'boolean' }],
     execute: (_node, inputs) => {

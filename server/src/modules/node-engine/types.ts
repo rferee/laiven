@@ -175,6 +175,8 @@ export type GraphIssueCode =
   | 'missing_terminal'
   | 'unwired_terminal'
   | 'unwired_pass'
+  | 'multiple_terminals'
+  | 'possible_multiple_terminals'
   | 'invalid_reference'
   | 'terminal_mismatch';
 

@@ -10,6 +10,8 @@ export const MAX_TOTAL_OUTPUT_LENGTH = 8 * 1024 * 1024;
 /** Strings and lists are cut to these sizes in trace steps. */
 export const MAX_TRACE_STRING_LENGTH = 2048;
 export const MAX_TRACE_ARRAY_LENGTH = 200;
+/** Characters of values all trace steps of one execution may hold together. */
+export const MAX_TRACE_TOTAL_LENGTH = 1024 * 1024;
 
 export const MAX_PATTERN_LENGTH = 2048;
 /** Wall-clock budget of one regex call. Real patterns finish in microseconds. */

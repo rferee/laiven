@@ -240,10 +240,7 @@ export async function main({ reset = false }: { reset?: boolean } = {}) {
         id: ruleNodeReturn,
         type: 'return_rule',
         position: { x: 650, y: 150 },
-        data: {
-          passMessage: 'Word contains a vowel',
-          failMessage: 'Word must contain at least one vowel',
-        },
+        data: { message: 'Word must contain at least one vowel' },
       },
     ],
     edges: [
@@ -480,10 +477,7 @@ export async function main({ reset = false }: { reset?: boolean } = {}) {
         id: appRuleNodeReturn,
         type: 'return_rule',
         position: { x: 650, y: 150 },
-        data: {
-          passMessage: 'Word is a verb',
-          failMessage: 'Word is not a verb',
-        },
+        data: { message: 'Word is not a verb' },
       },
     ],
     edges: [

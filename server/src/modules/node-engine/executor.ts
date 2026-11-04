@@ -5,7 +5,6 @@ import type {
   FailedNode,
   GraphEdge,
   GraphFailureCode,
-  GraphNode,
   NodeGraph,
   RuleExecutionResult,
   TerminalResult,
@@ -13,6 +12,7 @@ import type {
 } from './types.js';
 import { getNodeDefinition } from './registry.js';
 import { analyzeGraph } from './validate.js';
+import { edgeStatus, routeNode, type NodeState } from './routing.js';
 import { RegexTimeoutError } from './safe-regex.js';
 import { referenceName, toBool } from './coerce.js';
 import {
@@ -21,49 +21,15 @@ import {
   MAX_TOTAL_OUTPUT_LENGTH,
   MAX_TRACE_ARRAY_LENGTH,
   MAX_TRACE_STRING_LENGTH,
+  MAX_TRACE_TOTAL_LENGTH,
   REGEX_TIMEOUT_MS,
 } from './limits.js';
-
-type NodeStatus = 'executed' | 'inactive' | 'failed';
-
-interface NodeState {
-  status: NodeStatus;
-  outputs: Record<string, unknown>;
-  branchTaken?: string;
-}
-
-// An edge is active when its source ran and, for a branching node, the edge
-// leaves the arm that was taken. A failure poisons everything downstream, so
-// that no node ever runs on a value it did not receive.
-function edgeStatus(edge: GraphEdge, source: NodeState): NodeStatus {
-  if (source.status !== 'executed') return source.status;
-  if (source.branchTaken !== undefined && edge.sourceHandle !== source.branchTaken) return 'inactive';
-  return 'executed';
-}
 
 function readEdgeValue(edge: GraphEdge, source: NodeState): unknown {
   const { outputs } = source;
   const value = Object.hasOwn(outputs, edge.sourceHandle) ? outputs[edge.sourceHandle] : outputs.output;
   // A connected port is never undefined: nodes rely on that to tell "connected but empty" from "not connected".
   return value === undefined ? null : value;
-}
-
-// Decides whether a node runs. A port with edges from both arms of a branch
-// counts as active when either arm is. Every connected port must be active,
-// except on merge, which exists to join alternatives and needs just one.
-function routeNode(node: GraphNode, incoming: GraphEdge[], states: Map<string, NodeState>): NodeStatus {
-  if (incoming.length === 0) return 'executed';
-
-  const activeByPort = new Map<string, boolean>();
-  for (const edge of incoming) {
-    const status = edgeStatus(edge, states.get(edge.source)!);
-    if (status === 'failed') return 'failed';
-    activeByPort.set(edge.targetHandle, (activeByPort.get(edge.targetHandle) ?? false) || status === 'executed');
-  }
-
-  const active = [...activeByPort.values()];
-  const runs = node.type === 'merge' ? active.some(Boolean) : active.every(Boolean);
-  return runs ? 'executed' : 'inactive';
 }
 
 function gatherInputs(incoming: GraphEdge[], states: Map<string, NodeState>): Record<string, unknown> {
@@ -115,11 +81,19 @@ function traceString(value: string): string {
 function traceValue(value: unknown): unknown {
   if (typeof value === 'string') return traceString(value);
   if (Array.isArray(value)) return value.slice(0, MAX_TRACE_ARRAY_LENGTH).map(traceValue);
-  return value;
+  return typeof value === 'object' && value !== null ? '{…}' : value;
 }
 
-function traceRecord(record: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, traceValue(value)]));
+// Each value is already cut, but one long list wired into hundreds of nodes would
+// still serialize to hundreds of megabytes, so the whole trace has a budget too.
+function traceRecord(record: Record<string, unknown>, budget: { remaining: number }): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).map(([key, value]) => {
+    const traced = traceValue(value);
+    const size = charactersIn(traced);
+    if (size > budget.remaining) return [key, '… (trace limit reached)'];
+    budget.remaining -= size;
+    return [key, traced];
+  }));
 }
 
 function failure(
@@ -153,6 +127,7 @@ export function executeGraph(graph: NodeGraph, context: ExecutionContext): Execu
   }
 
   const startedAt = performance.now();
+  const traceBudget = { remaining: MAX_TRACE_TOTAL_LENGTH };
   let producedCharacters = 0;
   let timedOut = false;
 
@@ -205,7 +180,9 @@ export function executeGraph(graph: NodeGraph, context: ExecutionContext): Execu
       const state: NodeState = { status: 'executed', outputs };
       if (typeof outputs._branch === 'string') state.branchTaken = outputs._branch;
       states.set(nodeId, state);
-      trace.push({ nodeId, nodeType, inputs: traceRecord(inputs), outputs: traceRecord(outputs), status: 'success' });
+      trace.push({
+        nodeId, nodeType, inputs: traceRecord(inputs, traceBudget), outputs: traceRecord(outputs, traceBudget), status: 'success',
+      });
 
       if (definition.terminal) {
         terminals.push({
@@ -220,7 +197,7 @@ export function executeGraph(graph: NodeGraph, context: ExecutionContext): Execu
       const error = err instanceof Error ? err.message : String(err);
       states.set(nodeId, { status: 'failed', outputs: {} });
       failedNodes.push({ nodeId, nodeType, error });
-      trace.push({ nodeId, nodeType, inputs: traceRecord(inputs), outputs: {}, status: 'error', error });
+      trace.push({ nodeId, nodeType, inputs: traceRecord(inputs, traceBudget), outputs: {}, status: 'error', error });
     }
 
     if (producedCharacters > MAX_TOTAL_OUTPUT_LENGTH) {

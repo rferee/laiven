@@ -4,7 +4,7 @@ import { MAX_PATTERN_LENGTH, MAX_STRING_LENGTH, REGEX_TIMEOUT_MS } from './limit
 // User-authored patterns can backtrack exponentially, and neither try/catch nor
 // a timer can interrupt that on the event loop. A vm script's timeout can: V8
 // checks for termination while matching, and the catastrophic patterns below
-// stopped on time on Node 20.20 and 22.22 (`^(a+)+$`, `^(a|a)*$`, backreferences,
+// stopped on time on Node 20.20, 22.22 and 26.13 (`^(a+)+$`, `^(a|a)*$`, backreferences,
 // lookaheads). The script is sync and keeps JavaScript regex syntax, so stored
 // patterns with lookaround or backreferences keep working.
 //

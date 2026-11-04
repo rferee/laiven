@@ -42,7 +42,7 @@ export function toBool(value: unknown): boolean {
 }
 
 export function isEmptyValue(value: unknown): boolean {
-  return value === null || value === undefined || value === '';
+  return value === null || value === undefined || value === '' || (Array.isArray(value) && value.length === 0);
 }
 
 /** Equality for graph values: compared as NFC strings, and every kind of empty is equal. */
