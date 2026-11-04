@@ -25,7 +25,7 @@ export function nfcCharacterCount(value: string): number {
 export function validateEmail(value: string): string | null {
   const email = value.trim();
   if (!email) return 'Email is required';
-  if (new TextEncoder().encode(email).length > MAX_EMAIL_BYTES) return 'Email is too long';
+  if (new TextEncoder().encode(email.toLowerCase()).length > MAX_EMAIL_BYTES) return 'Email is too long';
   if (!EMAIL_REGEX.test(email)) return 'Invalid email address';
   return null;
 }

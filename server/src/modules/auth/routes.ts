@@ -25,7 +25,7 @@ const setupBody = z.object({
 // address is set, and older accounts may predate them.
 const loginBody = z.object({
   email: z.string({ required_error: 'Email is required', invalid_type_error: 'Email must be a string' })
-    .refine(emailFits, 'Email is too long').transform(normalizeEmail),
+    .transform(normalizeEmail).pipe(z.string().refine(emailFits, 'Email is too long')),
   password: z.string({ required_error: 'Password is required', invalid_type_error: 'Password must be a string' })
     .max(1024, 'Password is too long'),
 });
