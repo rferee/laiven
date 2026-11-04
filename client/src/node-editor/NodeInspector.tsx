@@ -150,16 +150,24 @@ function NumberField({
 /** What an integer field's text stores: a number while one holds it exactly, otherwise the digits. */
 function integerFromText(text: string): number | string | undefined {
   const trimmed = text.trim();
-  if (!WHOLE_NUMBER_TEXT.test(trimmed) || !isWholeLiteral(trimmed)) return undefined;
+  if (!isWholeLiteral(trimmed)) return undefined;
   const number = Number(trimmed);
   return Number.isSafeInteger(number) ? number : trimmed;
 }
 
 const INTEGER_INPUT = /^[+-]?\d*$/;
 
-function integerStep(text: string, step: bigint): string {
+/**
+ * The next value, counting exactly. Starts from every spelling the engine reads ("1e3",
+ * "2.0"), and from zero with nothing typed yet. Text that isn't a whole number stays as it
+ * is rather than turning into some unrelated number.
+ */
+function integerStep(text: string, step: bigint): string | null {
   const trimmed = text.trim();
-  return String((WHOLE_NUMBER_TEXT.test(trimmed) ? BigInt(trimmed) : 0n) + step);
+  if (trimmed === '' || trimmed === '+' || trimmed === '-') return String(step);
+  if (WHOLE_NUMBER_TEXT.test(trimmed)) return String(BigInt(trimmed) + step);
+  const number = Number(trimmed);
+  return Number.isSafeInteger(number) ? String(BigInt(number) + step) : null;
 }
 
 /**
@@ -189,6 +197,11 @@ function IntegerField({
     onCommit(integerFromText(next));
   };
 
+  const stepBy = (step: bigint) => {
+    const next = integerStep(text, step);
+    if (next !== null) apply(next);
+  };
+
   const stepper = (direction: 'up' | 'down') => (
     <UnstyledButton
       className={NumberInput.classes.control}
@@ -197,7 +210,7 @@ function IntegerField({
       aria-hidden
       // Not a click on the way out of the text box: the focus stays where it is.
       onMouseDown={(event) => event.preventDefault()}
-      onClick={() => apply(integerStep(text, direction === 'up' ? 1n : -1n))}
+      onClick={() => stepBy(direction === 'up' ? 1n : -1n)}
     >
       {direction === 'up' ? <IconChevronUp size={10} /> : <IconChevronDown size={10} />}
     </UnstyledButton>
@@ -224,7 +237,7 @@ function IntegerField({
       onKeyDown={(event) => {
         if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
         event.preventDefault();
-        apply(integerStep(text, event.key === 'ArrowUp' ? 1n : -1n));
+        stepBy(event.key === 'ArrowUp' ? 1n : -1n);
       }}
     />
   );
