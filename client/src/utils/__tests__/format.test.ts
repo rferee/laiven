@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { formatDate, formatDateTime, formatRelative } from '@/utils/format';
+import { formatDate, formatDateTime, formatRelative, nameInitial } from '@/utils/format';
 
 describe('formatDate', () => {
   it('formats a valid ISO date string', () => {
@@ -75,9 +75,17 @@ describe('formatRelative', () => {
     vi.spyOn(Date, 'now').mockReturnValue(now);
 
     const justNow = new Date('2026-04-05T12:00:00Z').toISOString();
-    const result = formatRelative(justNow);
-    // Locale-dependent output — cannot assert exact string across environments
-    expect(result).toBeTruthy();
+    expect(formatRelative(justNow)).toBe('just now');
+    expect(formatRelative(new Date('2026-04-05T11:59:30Z'))).toBe('just now');
+  });
+
+  it('uses hours rather than "yesterday" within the same calendar day', () => {
+    const now = new Date(2026, 3, 5, 23, 30);
+    vi.spyOn(Date, 'now').mockReturnValue(now.getTime());
+
+    const earlierToday = new Date(2026, 3, 5, 0, 30);
+    const expected = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(-23, 'hour');
+    expect(formatRelative(earlierToday)).toBe(expected);
   });
 
   it('falls back to formatDate for old dates', () => {
@@ -97,5 +105,19 @@ describe('formatRelative', () => {
 
   it('returns empty string for undefined', () => {
     expect(formatRelative(undefined)).toBe('');
+  });
+});
+
+describe('nameInitial', () => {
+  it('takes the first whole character', () => {
+    expect(nameInitial('alice')).toBe('A');
+    expect(nameInitial('\u{1D400}lice')).toBe('\u{1D400}');
+    expect(nameInitial('\u{1F468}\u200D\u{1F4BB} dev')).toBe('\u{1F468}\u200D\u{1F4BB}');
+  });
+
+  it('uses the fallback for an empty name', () => {
+    expect(nameInitial('')).toBe('U');
+    expect(nameInitial('   ')).toBe('U');
+    expect(nameInitial(null)).toBe('U');
   });
 });

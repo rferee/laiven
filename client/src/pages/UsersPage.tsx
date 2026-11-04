@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Anchor,
@@ -32,9 +32,11 @@ import {
 } from '@tabler/icons-react';
 import { getUsers, createUser, updateUser, deleteUser } from '@/api/users';
 import type { UserRecord, CreateUserData, UpdateUserData } from '@/api/users';
-import { formatDate } from '@/utils/format';
-import { validateEmail, validatePassword } from '@/utils/validation';
+import { AUTH_QUERY_KEY, useAuth } from '@/hooks/useAuth';
 import { getApiErrorMessage } from '@/utils/errors';
+import { formatDate } from '@/utils/format';
+import { INSTANCE_ROLE_OPTIONS, instanceRoleColor, instanceRoleLabel } from '@/utils/roles';
+import { requiredText, validateEmail, validatePassword } from '@/utils/validation';
 import TopBar from '@/components/TopBar';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
@@ -58,16 +60,10 @@ function CreateUserModal({
       role: 'user',
     },
     validateInputOnBlur: true,
-    validateInputOnChange: ['email'],
     validate: {
-      email: (value) => {
-        // Don't nag before they've even typed an "@" — they're mid-local-part.
-        if (value && !value.includes('@')) return null;
-        return validateEmail(value);
-      },
-      displayName: (value) =>
-        !value.trim() ? 'Display name is required' : null,
-      password: validatePassword,
+      email: validateEmail,
+      displayName: requiredText('Display name'),
+      password: (value) => validatePassword(value),
     },
   });
 
@@ -111,12 +107,18 @@ function CreateUserModal({
         </Alert>
       )}
 
-      <form onSubmit={form.onSubmit((values) => mutation.mutate(values))} noValidate>
+      <form
+        onSubmit={form.onSubmit((values) =>
+          mutation.mutate({ ...values, email: values.email.trim(), displayName: values.displayName.trim() }),
+        )}
+        noValidate
+      >
         <Stack gap="md">
           <TextInput
             label="Email"
-            placeholder="user@example.com"
             type="email"
+            autoCapitalize="none"
+            placeholder="user@example.com"
             withAsterisk
             {...form.getInputProps('email')}
           />
@@ -134,10 +136,8 @@ function CreateUserModal({
           />
           <Select
             label="Role"
-            data={[
-              { value: 'user', label: 'User' },
-              { value: 'instance_admin', label: 'Instance Admin' },
-            ]}
+            data={INSTANCE_ROLE_OPTIONS}
+            allowDeselect={false}
             {...form.getInputProps('role')}
           />
           <Group justify="flex-end">
@@ -154,66 +154,37 @@ function CreateUserModal({
   );
 }
 
-function EditUserModal({
-  opened,
-  onClose,
-  user,
-}: {
-  opened: boolean;
-  onClose: () => void;
-  user: UserRecord | null;
-}) {
+type EditUserValues = Required<Pick<UpdateUserData, 'email' | 'displayName' | 'password' | 'role'>>;
+
+// Rendered only while a user is selected and keyed by user, so its fields always
+// start from that user and a cancelled edit can't reach a later save.
+function EditUserForm({ user, onClose }: { user: UserRecord; onClose: () => void }) {
   const queryClient = useQueryClient();
+  const { user: currentUser } = useAuth();
+  const isSelf = currentUser?.id === user.id;
   const [error, setError] = useState<string | null>(null);
 
-  const form = useForm<UpdateUserData & { password: string }>({
+  const form = useForm<EditUserValues>({
     initialValues: {
-      email: '',
-      displayName: '',
+      email: user.email,
+      displayName: user.displayName,
       password: '',
-      role: 'user',
+      role: user.role,
     },
     validateInputOnBlur: true,
-    validateInputOnChange: ['email'],
     validate: {
-      email: (value) => {
-        if (value && !value.includes('@')) return null;
-        return validateEmail(value ?? '');
-      },
-      displayName: (value) => {
-        if (!value || !value.trim()) return 'Display name is required';
-        return null;
-      },
-      // Edit-mode password is optional — empty means "don't change"
-      password: (value) => {
-        if (value && value.length < 8) return 'Password must be at least 8 characters';
-        return null;
-      },
+      email: validateEmail,
+      displayName: requiredText('Display name'),
+      password: (value) => (value ? validatePassword(value) : null),
     },
   });
 
-  // Reseed the form whenever the edited user changes (keyed on id so we
-  // don't clobber in-progress edits while the same user is open).
-  useEffect(() => {
-    if (user) {
-      form.setValues({
-        email: user.email,
-        displayName: user.displayName,
-        password: '',
-        role: user.role,
-      });
-      form.resetDirty();
-      form.resetTouched();
-      setError(null);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id]);
-
   const mutation = useMutation({
-    mutationFn: (data: UpdateUserData) => updateUser(user!.id, data),
+    mutationFn: (data: UpdateUserData) => updateUser(user.id, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['users'] });
-      setError(null);
+      // The menu shows the signed-in user's own name and role.
+      if (isSelf) queryClient.invalidateQueries({ queryKey: AUTH_QUERY_KEY });
       onClose();
     },
     onError: (err: unknown) => {
@@ -221,28 +192,24 @@ function EditUserModal({
     },
   });
 
-  const handleSubmit = (values: UpdateUserData & { password: string }) => {
+  const handleSubmit = (values: EditUserValues) => {
+    const email = values.email.trim();
+    const displayName = values.displayName.trim();
     const updates: UpdateUserData = {};
-    if (values.email && values.email !== user?.email) updates.email = values.email;
-    if (values.displayName && values.displayName !== user?.displayName) updates.displayName = values.displayName;
-    if (values.role && values.role !== user?.role) updates.role = values.role;
+    if (email !== user.email) updates.email = email;
+    if (displayName !== user.displayName) updates.displayName = displayName;
+    if (values.role !== user.role) updates.role = values.role;
     if (values.password) updates.password = values.password;
+    if (Object.keys(updates).length === 0) {
+      onClose();
+      return;
+    }
+    setError(null);
     mutation.mutate(updates);
   };
 
-  const handleClose = () => {
-    setError(null);
-    onClose();
-  };
-
   return (
-    <Modal
-      opened={opened}
-      onClose={handleClose}
-      title="Edit User"
-      size="md"
-      closeOnClickOutside={false}
-    >
+    <>
       {error && (
         <Alert
           icon={<IconAlertCircle size={18} />}
@@ -260,8 +227,9 @@ function EditUserModal({
         <Stack gap="md">
           <TextInput
             label="Email"
-            placeholder="user@example.com"
             type="email"
+            autoCapitalize="none"
+            placeholder="user@example.com"
             withAsterisk
             {...form.getInputProps('email')}
           />
@@ -274,18 +242,20 @@ function EditUserModal({
           <PasswordInput
             label="New Password"
             placeholder="Leave blank to keep current"
+            autoComplete="new-password"
+            description="Setting one signs this user out everywhere and revokes their API keys."
             {...form.getInputProps('password')}
           />
           <Select
             label="Role"
-            data={[
-              { value: 'user', label: 'User' },
-              { value: 'instance_admin', label: 'Instance Admin' },
-            ]}
+            data={INSTANCE_ROLE_OPTIONS}
+            allowDeselect={false}
+            disabled={isSelf}
+            description={isSelf ? 'Another administrator has to change your own role.' : undefined}
             {...form.getInputProps('role')}
           />
           <Group justify="flex-end">
-            <Button variant="default" onClick={handleClose}>
+            <Button variant="default" onClick={onClose}>
               Cancel
             </Button>
             <Button type="submit" loading={mutation.isPending}>
@@ -294,6 +264,26 @@ function EditUserModal({
           </Group>
         </Stack>
       </form>
+    </>
+  );
+}
+
+function EditUserModal({
+  onClose,
+  user,
+}: {
+  onClose: () => void;
+  user: UserRecord | null;
+}) {
+  return (
+    <Modal
+      opened={!!user}
+      onClose={onClose}
+      title="Edit User"
+      size="md"
+      closeOnClickOutside={false}
+    >
+      {user && <EditUserForm key={user.id} user={user} onClose={onClose} />}
     </Modal>
   );
 }
@@ -318,7 +308,7 @@ function DeleteUserModal({
       onClose();
     },
     onError: (err: unknown) => {
-      setError(getApiErrorMessage(err, 'Failed to delete user'));
+      setError(getApiErrorMessage(err, 'Failed to deactivate user'));
     },
   });
 
@@ -328,7 +318,7 @@ function DeleteUserModal({
   };
 
   return (
-    <Modal opened={opened} onClose={handleClose} title="Delete User" size="sm">
+    <Modal opened={opened} onClose={handleClose} title="Deactivate User" size="sm">
       {error && (
         <Alert
           icon={<IconAlertCircle size={18} />}
@@ -351,8 +341,8 @@ function DeleteUserModal({
           ({user?.email})?
         </Text>
         <Alert color="sunset" variant="light" icon={<IconAlertCircle size={16} />}>
-          The user will lose access immediately. This action can be reversed by an
-          administrator.
+          The user will lose access immediately. Laiven has no way to reactivate an
+          account afterwards.
         </Alert>
         <Group justify="flex-end">
           <Button variant="default" onClick={handleClose}>
@@ -363,7 +353,7 @@ function DeleteUserModal({
             onClick={() => mutation.mutate()}
             loading={mutation.isPending}
           >
-            Delete User
+            Deactivate User
           </Button>
         </Group>
       </Stack>
@@ -377,8 +367,9 @@ export default function UsersPage() {
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [editUser, setEditUser] = useState<UserRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<UserRecord | null>(null);
+  const { user: currentUser } = useAuth();
 
-  const { data, isLoading, error, refetch } = useQuery({
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['users'],
     queryFn: getUsers,
   });
@@ -423,11 +414,12 @@ export default function UsersPage() {
 
           {isLoading ? (
             <SkeletonList height={52} />
-          ) : error ? (
+          ) : error && !data ? (
             <LoadErrorAlert
               error={error}
               fallback="Failed to load users. Make sure you have administrator permissions."
               onRetry={() => refetch()}
+              retrying={isFetching}
             />
           ) : users.length === 0 ? (
             <EmptyStateCard
@@ -466,12 +458,8 @@ export default function UsersPage() {
                         </Text>
                       </Table.Td>
                       <Table.Td>
-                        <Badge
-                          color={user.role === 'instance_admin' ? 'indigo' : 'gray'}
-                          variant="light"
-                          size="sm"
-                        >
-                          {user.role === 'instance_admin' ? 'Admin' : 'User'}
+                        <Badge color={instanceRoleColor(user.role)} variant="light" size="sm">
+                          {instanceRoleLabel(user.role)}
                         </Badge>
                       </Table.Td>
                       <Table.Td>
@@ -486,21 +474,25 @@ export default function UsersPage() {
                               variant="subtle"
                               size="sm"
                               color="blue"
+                              aria-label={`Edit ${user.displayName}`}
                               onClick={() => setEditUser(user)}
                             >
                               <IconEdit size={14} />
                             </ActionIcon>
                           </Tooltip>
-                          <Tooltip label="Delete user">
-                            <ActionIcon
-                              variant="subtle"
-                              size="sm"
-                              color="red"
-                              onClick={() => setDeleteTarget(user)}
-                            >
-                              <IconTrash size={14} />
-                            </ActionIcon>
-                          </Tooltip>
+                          {user.id !== currentUser?.id && (
+                            <Tooltip label="Deactivate user">
+                              <ActionIcon
+                                variant="subtle"
+                                size="sm"
+                                color="red"
+                                aria-label={`Deactivate ${user.displayName}`}
+                                onClick={() => setDeleteTarget(user)}
+                              >
+                                <IconTrash size={14} />
+                              </ActionIcon>
+                            </Tooltip>
+                          )}
                         </Group>
                       </Table.Td>
                     </Table.Tr>
@@ -517,7 +509,6 @@ export default function UsersPage() {
         onClose={() => setCreateModalOpen(false)}
       />
       <EditUserModal
-        opened={!!editUser}
         onClose={() => setEditUser(null)}
         user={editUser}
       />

@@ -15,8 +15,7 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import type { SyntheticListenerMap } from '@dnd-kit/core/dist/hooks/utilities';
-import type { DraggableAttributes } from '@dnd-kit/core';
+import type { DraggableAttributes, DraggableSyntheticListeners } from '@dnd-kit/core';
 
 /**
  * Props to spread onto an explicit drag handle element (e.g. a small grab icon)
@@ -26,13 +25,15 @@ import type { DraggableAttributes } from '@dnd-kit/core';
 export interface DragHandleProps {
   ref: (element: HTMLElement | null) => void;
   attributes: DraggableAttributes;
-  listeners: SyntheticListenerMap | undefined;
+  listeners: DraggableSyntheticListeners;
   style: CSSProperties;
 }
 
 export interface SortableListProps<T extends { id: string }> {
   items: T[];
   onReorder: (newIds: string[]) => void;
+  /** Stops new drags, for example while the last order is still being saved. */
+  disabled?: boolean;
   renderItem: (
     item: T,
     isDragging: boolean,
@@ -87,6 +88,7 @@ function SortableRow<T extends { id: string }>({ item, renderItem }: SortableRow
 export default function SortableList<T extends { id: string }>({
   items,
   onReorder,
+  disabled = false,
   renderItem,
 }: SortableListProps<T>) {
   const sensors = useSensors(
@@ -121,6 +123,7 @@ export default function SortableList<T extends { id: string }>({
       <SortableContext
         items={items.map((i) => i.id)}
         strategy={verticalListSortingStrategy}
+        disabled={disabled}
       >
         {items.map((item) => (
           <SortableRow key={item.id} item={item} renderItem={renderItem} />

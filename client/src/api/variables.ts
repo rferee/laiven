@@ -1,9 +1,17 @@
 import apiClient from '@/api/client';
 import type { RegenerationStatus } from '@/api/words';
 
+/** Items are stored as text, so a read always returns a string. */
 export interface VariableItem {
+  id: string;
+  variableId: string;
+  value: string;
+  displayOrder: number;
+}
+
+/** What a save sends. The server checks the value against the variable's data type. */
+export interface VariableItemInput {
   value: string | number | boolean;
-  label?: string;
 }
 
 export interface Variable {
@@ -13,7 +21,6 @@ export interface Variable {
   kind: 'constant' | 'array';
   dataType: 'string' | 'one-of' | 'integer' | 'boolean';
   items: VariableItem[];
-  description?: string;
   createdAt: string;
   updatedAt: string;
   /** Present when the save regenerated derivatives. May still be running. */
@@ -24,27 +31,14 @@ export interface CreateVariableData {
   name: string;
   kind?: 'constant' | 'array';
   dataType?: Variable['dataType'];
-  items: VariableItem[];
-  description?: string;
+  items: VariableItemInput[];
 }
 
 export interface UpdateVariableData {
   name?: string;
   kind?: 'constant' | 'array';
   dataType?: Variable['dataType'];
-  items?: VariableItem[];
-  description?: string;
-}
-
-export interface VariableVersion {
-  id: string;
-  entityId: string;
-  versionNumber: number;
-  changeType: 'created' | 'updated' | 'deleted';
-  snapshot: Variable;
-  userId: string;
-  userName: string;
-  createdAt: string;
+  items?: VariableItemInput[];
 }
 
 export async function getVariables(projectId: string) {
@@ -58,13 +52,6 @@ export async function createVariable(projectId: string, payload: CreateVariableD
   const { data } = await apiClient.post<Variable>(
     `/projects/${projectId}/variables`,
     payload,
-  );
-  return data;
-}
-
-export async function getVariable(projectId: string, id: string) {
-  const { data } = await apiClient.get<Variable>(
-    `/projects/${projectId}/variables/${id}`,
   );
   return data;
 }
@@ -85,9 +72,3 @@ export async function deleteVariable(projectId: string, id: string) {
   await apiClient.delete(`/projects/${projectId}/variables/${id}`);
 }
 
-export async function getVariableVersions(projectId: string, id: string) {
-  const { data } = await apiClient.get<{ items: VariableVersion[] }>(
-    `/projects/${projectId}/variables/${id}/versions`,
-  );
-  return data;
-}

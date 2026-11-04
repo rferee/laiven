@@ -17,6 +17,8 @@ export interface ApplicabilityRuleLink {
   required: boolean;
   displayOrder: number;
   ruleEnabled: boolean;
+  /** Present on a response to a change that regenerated derivatives. */
+  regeneration?: RegenerationStatus;
 }
 
 export interface DerivativeType {
@@ -52,17 +54,6 @@ export interface UpdateDerivativeTypeData {
   dependencies?: string[];
 }
 
-export interface DerivativeTypeVersion {
-  id: string;
-  entityId: string;
-  versionNumber: number;
-  changeType: 'created' | 'updated' | 'deleted';
-  snapshot: DerivativeType;
-  userId: string;
-  userName: string;
-  createdAt: string;
-}
-
 export async function getDerivativeTypes(projectId: string) {
   const { data } = await apiClient.get<{ items: DerivativeType[] }>(
     `/projects/${projectId}/derivative-types`,
@@ -81,13 +72,6 @@ export async function createDerivativeType(
   return data;
 }
 
-export async function getDerivativeType(projectId: string, id: string) {
-  const { data } = await apiClient.get<DerivativeType>(
-    `/projects/${projectId}/derivative-types/${id}`,
-  );
-  return data;
-}
-
 export async function updateDerivativeType(
   projectId: string,
   id: string,
@@ -101,22 +85,13 @@ export async function updateDerivativeType(
 }
 
 export async function deleteDerivativeType(projectId: string, id: string) {
-  await apiClient.delete(`/projects/${projectId}/derivative-types/${id}`);
-}
-
-export async function getDerivativeTypeVersions(projectId: string, id: string) {
-  const { data } = await apiClient.get<{ items: DerivativeTypeVersion[] }>(
-    `/projects/${projectId}/derivative-types/${id}/versions`,
+  const { data } = await apiClient.delete<{ success: true; regeneration?: RegenerationStatus }>(
+    `/projects/${projectId}/derivative-types/${id}`,
   );
   return data;
 }
 
-export async function getApplicabilityRules(projectId: string, dtId: string) {
-  const { data } = await apiClient.get<{ items: ApplicabilityRuleLink[] }>(
-    `/projects/${projectId}/derivative-types/${dtId}/applicability-rules`,
-  );
-  return data;
-}
+// ── Applicability rule links ─────────────────────────────────────────
 
 export async function linkApplicabilityRule(
   projectId: string,
@@ -148,9 +123,10 @@ export async function unlinkApplicabilityRule(
   dtId: string,
   linkId: string,
 ) {
-  await apiClient.delete(
+  const { data } = await apiClient.delete<{ success: true; regeneration?: RegenerationStatus }>(
     `/projects/${projectId}/derivative-types/${dtId}/applicability-rules/${linkId}`,
   );
+  return data;
 }
 
 export async function reorderApplicabilityRules(

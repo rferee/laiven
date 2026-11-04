@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   Button,
@@ -8,19 +8,15 @@ import {
   Badge,
   Card,
   TextInput,
-  Textarea,
   Switch,
-  Modal,
   ActionIcon,
-  Alert,
   Table,
   Tooltip,
   Box,
-  Divider,
   List,
   Checkbox,
 } from '@mantine/core';
-import { useForm } from '@mantine/form';
+import { notifications } from '@mantine/notifications';
 import { useDisclosure } from '@mantine/hooks';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
@@ -45,38 +41,30 @@ import EmptyStateCard from '@/components/EmptyStateCard';
 import LoadErrorAlert from '@/components/LoadErrorAlert';
 import DeleteConfirmModal from '@/components/DeleteConfirmModal';
 import BulkSelectionToolbar from '@/components/BulkSelectionToolbar';
-
-interface CreateFormValues {
-  name: string;
-  description: string;
-}
+import { CreateRuleModal } from '@/components/RuleLinkModals';
+import { useProjectRole } from '@/hooks/useProjectRole';
+import { useRegenerationReport } from '@/hooks/useRegenerationReport';
+import { getApiErrorMessage } from '@/utils/errors';
+import { queryKeys } from '@/utils/queryKeys';
 
 export default function RulesLibraryPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { canAdminister } = useProjectRole(projectId);
+  const { report: reportRegeneration } = useRegenerationReport(projectId);
   const [createOpened, { open: openCreate, close: closeCreate }] = useDisclosure(false);
   const [deleteTarget, setDeleteTarget] = useState<Rule | null>(null);
-  // Retain the most recently-set delete target so the confirmation modal can
-  // continue to show the rule name during its exit animation (after
-  // `deleteTarget` has been cleared).
-  const lastDeleteTargetRef = useRef<Rule | null>(null);
-  useEffect(() => {
-    if (deleteTarget) {
-      lastDeleteTargetRef.current = deleteTarget;
-    }
-  }, [deleteTarget]);
-  const deleteDisplayTarget = deleteTarget ?? lastDeleteTargetRef.current;
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  const { data: rulesData, isLoading, error } = useQuery({
+  const { data: rulesData, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['projects', projectId, 'rules'],
     queryFn: () => getRules(projectId!),
     enabled: !!projectId,
   });
 
-  const rules = rulesData?.items ?? [];
+  const rules = useMemo(() => rulesData?.items ?? [], [rulesData]);
 
   const filteredRules = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -88,51 +76,89 @@ export default function RulesLibraryPage() {
     });
   }, [rules, search]);
 
-  const createForm = useForm<CreateFormValues>({
-    initialValues: { name: '', description: '' },
-    validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-    },
-  });
+  const invalidateRuleUsers = () => {
+    queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
+    queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'word-rules'] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.derivativeTypes(projectId) });
+  };
 
   const createMutation = useMutation({
     mutationFn: (payload: CreateRuleData) => createRule(projectId!, payload),
     onSuccess: (newRule) => {
       queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
       closeCreate();
-      createForm.reset();
       navigate(`/projects/${projectId}/rules/${newRule.id}/editor`);
     },
+    onError: () => {},
   });
 
   const toggleMutation = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
       updateRule(projectId!, id, { enabled }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
+    onSuccess: (updated) => reportRegeneration(updated.regeneration),
+    onError: (err) => {
+      notifications.show({
+        title: 'Not changed',
+        message: getApiErrorMessage(err, 'The rule could not be changed.'),
+        color: 'red',
+      });
     },
+    onSettled: invalidateRuleUsers,
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteRule(projectId!, id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'word-rules'] });
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'derivative-types'] });
+    onSuccess: (result, id) => {
+      invalidateRuleUsers();
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
       setDeleteTarget(null);
+      reportRegeneration(result.regeneration);
     },
+    onError: () => {},
   });
 
+  // One at a time: each save takes the project's config lock and may regenerate, and a
+  // failure on one rule must not hide what happened to the others.
   const bulkToggleMutation = useMutation({
-    mutationFn: async ({ ids, enabled }: { ids: string[]; enabled: boolean }) => {
-      await Promise.all(
-        ids.map((id) => updateRule(projectId!, id, { enabled })),
-      );
+    mutationFn: async ({ targets, enabled }: { targets: Rule[]; enabled: boolean }) => {
+      const failures: Array<{ rule: Rule; message: string }> = [];
+      let regeneration: Rule['regeneration'];
+      for (const rule of targets) {
+        try {
+          const updated = await updateRule(projectId!, rule.id, { enabled });
+          regeneration = updated.regeneration ?? regeneration;
+        } catch (err) {
+          failures.push({ rule, message: getApiErrorMessage(err, 'Failed to save.') });
+        }
+      }
+      return { failures, regeneration, total: targets.length };
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
-      setSelectedIds(new Set());
+    onSuccess: ({ failures, regeneration, total }) => {
+      // The ones that failed stay selected, ready to retry.
+      setSelectedIds(new Set(failures.map(({ rule }) => rule.id)));
+      reportRegeneration(regeneration);
+      if (failures.length > 0) {
+        notifications.show({
+          title: `${total - failures.length} of ${total} rules changed`,
+          color: 'red',
+          autoClose: false,
+          message: (
+            <List size="sm">
+              {failures.map(({ rule, message }) => (
+                <List.Item key={rule.id}>
+                  {rule.name}: {message}
+                </List.Item>
+              ))}
+            </List>
+          ),
+        });
+      }
     },
+    onSettled: invalidateRuleUsers,
   });
 
   const toggleSelectOne = (id: string, checked: boolean) => {
@@ -161,22 +187,33 @@ export default function RulesLibraryPage() {
     });
   };
 
-  const selectedCount = selectedIds.size;
+  // Only rules that still exist count, and any the search hides are named as such.
+  const selectedRules = rules.filter((r) => selectedIds.has(r.id));
+  const selectedCount = selectedRules.length;
+  const hiddenSelectedCount = selectedRules.filter((r) => !filteredRules.includes(r)).length;
 
-  const handleCreate = (values: CreateFormValues) => {
-    const payload: CreateRuleData = {
-      name: values.name.trim(),
-      description: values.description.trim() || null,
-      graph: { nodes: [], edges: [] },
-    };
-    createMutation.mutate(payload);
+  const closeDelete = () => {
+    setDeleteTarget(null);
+    deleteMutation.reset();
   };
 
-  if (error) {
-    return <LoadErrorAlert title="Error loading rules" error={error} />;
+  const closeCreateModal = () => {
+    closeCreate();
+    createMutation.reset();
+  };
+
+  if (error && !rulesData) {
+    return (
+      <LoadErrorAlert
+        error={error}
+        fallback="The rules could not be loaded."
+        onRetry={() => void refetch()}
+        retrying={isFetching}
+      />
+    );
   }
 
-  const deleteUsage = deleteDisplayTarget?.usage;
+  const deleteUsage = deleteTarget?.usage;
   const deleteHasUsage =
     !!deleteUsage?.asWordRule || (deleteUsage?.derivativeTypes?.length ?? 0) > 0;
 
@@ -187,9 +224,11 @@ export default function RulesLibraryPage() {
         title="Rules Library"
         description="Reusable validation rules used by words and derivative types."
         actions={
-          <Button size="sm" leftSection={<IconPlus size={16} />} onClick={openCreate}>
-            New Rule
-          </Button>
+          canAdminister && (
+            <Button size="sm" leftSection={<IconPlus size={16} />} onClick={openCreate}>
+              New Rule
+            </Button>
+          )
         }
       />
 
@@ -201,35 +240,28 @@ export default function RulesLibraryPage() {
       />
 
       <BulkSelectionToolbar
-        count={selectedCount}
+        count={canAdminister ? selectedCount : 0}
         noun="rule"
+        note={hiddenSelectedCount > 0 ? `(${hiddenSelectedCount} hidden by the search)` : undefined}
         onClear={() => setSelectedIds(new Set())}
+        clearDisabled={bulkToggleMutation.isPending}
         actions={[
           {
             label: `Enable ${selectedCount}`,
             color: 'green',
             icon: <IconCheck size={14} />,
             loading: bulkToggleMutation.isPending,
-            onClick: () =>
-              bulkToggleMutation.mutate({
-                ids: Array.from(selectedIds),
-                enabled: true,
-              }),
+            onClick: () => bulkToggleMutation.mutate({ targets: selectedRules, enabled: true }),
           },
           {
             label: `Disable ${selectedCount}`,
             color: 'orange',
             icon: <IconX size={14} />,
             loading: bulkToggleMutation.isPending,
-            onClick: () =>
-              bulkToggleMutation.mutate({
-                ids: Array.from(selectedIds),
-                enabled: false,
-              }),
+            onClick: () => bulkToggleMutation.mutate({ targets: selectedRules, enabled: false }),
           },
         ]}
       />
-
 
       {isLoading ? (
         <SkeletonList height={56} />
@@ -238,11 +270,11 @@ export default function RulesLibraryPage() {
           icon={<IconRuler size={48} stroke={1} color="var(--mantine-color-dimmed)" />}
           title="The rules library is empty"
           description="Rules are reusable node graphs that validate attribute values. Once created, link them to words or to derivative types as applicability rules."
-          action={{
-            label: 'Create your first rule',
-            icon: <IconPlus size={16} />,
-            onClick: openCreate,
-          }}
+          action={
+            canAdminister
+              ? { label: 'Create your first rule', icon: <IconPlus size={16} />, onClick: openCreate }
+              : undefined
+          }
         />
       ) : filteredRules.length === 0 ? (
         <Card withBorder radius="md" padding="md">
@@ -255,19 +287,21 @@ export default function RulesLibraryPage() {
           <Table highlightOnHover verticalSpacing="sm">
             <Table.Thead>
               <Table.Tr>
-                <Table.Th w={40}>
-                  <Checkbox
-                    aria-label="Select all rules"
-                    checked={allFilteredSelected}
-                    indeterminate={someFilteredSelected}
-                    onChange={(e) => toggleSelectAll(e.currentTarget.checked)}
-                  />
-                </Table.Th>
+                {canAdminister && (
+                  <Table.Th w={40}>
+                    <Checkbox
+                      aria-label="Select all rules"
+                      checked={allFilteredSelected}
+                      indeterminate={someFilteredSelected}
+                      onChange={(e) => toggleSelectAll(e.currentTarget.checked)}
+                    />
+                  </Table.Th>
+                )}
                 <Table.Th>Name</Table.Th>
                 <Table.Th>Description</Table.Th>
                 <Table.Th>Usage</Table.Th>
                 <Table.Th w={110}>Enabled</Table.Th>
-                <Table.Th w={110} ta="right">Actions</Table.Th>
+                {canAdminister && <Table.Th w={110} ta="right">Actions</Table.Th>}
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
@@ -282,15 +316,17 @@ export default function RulesLibraryPage() {
                     style={{ cursor: 'pointer' }}
                     onClick={() => navigate(`/projects/${projectId}/rules/${rule.id}/editor`)}
                   >
-                    <Table.Td onClick={(e) => e.stopPropagation()}>
-                      <Checkbox
-                        aria-label={`Select ${rule.name}`}
-                        checked={isSelected}
-                        onChange={(e) =>
-                          toggleSelectOne(rule.id, e.currentTarget.checked)
-                        }
-                      />
-                    </Table.Td>
+                    {canAdminister && (
+                      <Table.Td onClick={(e) => e.stopPropagation()}>
+                        <Checkbox
+                          aria-label={`Select ${rule.name}`}
+                          checked={isSelected}
+                          onChange={(e) =>
+                            toggleSelectOne(rule.id, e.currentTarget.checked)
+                          }
+                        />
+                      </Table.Td>
+                    )}
                     <Table.Td>
                       <Text fw={500} size="sm">
                         {rule.name}
@@ -330,6 +366,7 @@ export default function RulesLibraryPage() {
                           <Switch
                             size="sm"
                             checked={rule.enabled}
+                            disabled={!canAdminister}
                             onChange={(e) =>
                               toggleMutation.mutate({
                                 id: rule.id,
@@ -340,20 +377,23 @@ export default function RulesLibraryPage() {
                         </Box>
                       </Tooltip>
                     </Table.Td>
-                    <Table.Td onClick={(e) => e.stopPropagation()}>
-                      <Group gap={4} justify="flex-end">
-                        <Tooltip label="Delete">
-                          <ActionIcon
-                            variant="subtle"
-                            size="sm"
-                            color="red"
-                            onClick={() => setDeleteTarget(rule)}
-                          >
-                            <IconTrash size={14} />
-                          </ActionIcon>
-                        </Tooltip>
-                      </Group>
-                    </Table.Td>
+                    {canAdminister && (
+                      <Table.Td onClick={(e) => e.stopPropagation()}>
+                        <Group gap={4} justify="flex-end">
+                          <Tooltip label="Delete">
+                            <ActionIcon
+                              variant="subtle"
+                              size="sm"
+                              color="red"
+                              aria-label={`Delete ${rule.name}`}
+                              onClick={() => setDeleteTarget(rule)}
+                            >
+                              <IconTrash size={14} />
+                            </ActionIcon>
+                          </Tooltip>
+                        </Group>
+                      </Table.Td>
+                    )}
                   </Table.Tr>
                 );
               })}
@@ -362,94 +402,42 @@ export default function RulesLibraryPage() {
         </Card>
       )}
 
-      {/* Create Modal */}
-      <Modal
+      <CreateRuleModal
         opened={createOpened}
-        onClose={() => {
-          closeCreate();
-          createForm.reset();
-        }}
+        onClose={closeCreateModal}
+        onSubmit={(values) => createMutation.mutate({ ...values, graph: { nodes: [], edges: [] } })}
         title="Create rule"
-        size="md"
-        closeOnClickOutside={false}
-      >
-        <form onSubmit={createForm.onSubmit(handleCreate)}>
-          <Stack gap="md">
-            <TextInput
-              label="Name"
-              placeholder="e.g. Vowel Harmony Check"
-              withAsterisk
-              autoFocus
-              {...createForm.getInputProps('name')}
-            />
-            <Textarea
-              label="Description"
-              placeholder="Optional description"
-              autosize
-              minRows={2}
-              {...createForm.getInputProps('description')}
-            />
-            <Text size="xs" c="dimmed">
-              After creating, you will be taken to the node graph editor to
-              define the validation logic. You can link this rule to words or
-              derivative types from their respective pages.
-            </Text>
-            {createMutation.isError && (
-              <Alert color="red" variant="light">
-                {(createMutation.error as Error).message}
-              </Alert>
-            )}
-            <Group justify="flex-end" gap="sm">
-              <Button
-                variant="default"
-                onClick={() => {
-                  closeCreate();
-                  createForm.reset();
-                }}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" loading={createMutation.isPending}>
-                Create & open editor
-              </Button>
-            </Group>
-          </Stack>
-        </form>
-      </Modal>
+        hint="After creating, you will be taken to the node graph editor to define the validation logic. You can link this rule to words or derivative types from their respective pages."
+        loading={createMutation.isPending}
+        error={createMutation.error}
+      />
 
-      {/* Delete Confirmation Modal */}
       <DeleteConfirmModal
-        target={deleteDisplayTarget}
-        onClose={() => setDeleteTarget(null)}
+        target={deleteTarget}
+        onClose={closeDelete}
         entityLabel="Rule"
-        extraContent={
-          deleteHasUsage && deleteUsage ? (
-            <>
-              <Divider />
-              <Alert color="sunset" variant="light" title="This rule is in use">
-                <Stack gap={6}>
-                  <Text size="sm">
-                    Deleting it will unlink the rule from the following places:
-                  </Text>
-                  <List size="sm">
-                    {deleteUsage.asWordRule && (
-                      <List.Item>
-                        Word rules (will be removed from this project's word validation)
-                      </List.Item>
-                    )}
-                    {deleteUsage.derivativeTypes.map((dt) => (
-                      <List.Item key={dt.id}>
-                        Derivative type <b>{dt.name}</b> applicability
-                      </List.Item>
-                    ))}
-                  </List>
-                </Stack>
-              </Alert>
-            </>
-          ) : null
-        }
+        projectId={projectId!}
         mutation={deleteMutation}
         onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
+        warning={
+          deleteHasUsage && deleteUsage ? (
+            <Stack gap={6}>
+              <Text size="sm">This can't be undone, and it unlinks the rule from:</Text>
+              <List size="sm">
+                {deleteUsage.asWordRule && (
+                  <List.Item>Word rules (it stops validating this project's words)</List.Item>
+                )}
+                {deleteUsage.derivativeTypes.map((dt) => (
+                  <List.Item key={dt.id}>
+                    Derivative type <b>{dt.name}</b> applicability
+                  </List.Item>
+                ))}
+              </List>
+            </Stack>
+          ) : (
+            "This can't be undone. The rule isn't linked anywhere."
+          )
+        }
       />
     </Stack>
   );

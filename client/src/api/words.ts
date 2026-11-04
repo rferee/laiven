@@ -1,11 +1,11 @@
+import type { QueryClient } from '@tanstack/react-query';
 import apiClient from '@/api/client';
+import type { WordValidationError } from '@/api/words-validate';
 
 export interface DerivativeValue {
   derivativeTypeId: string;
   name?: string;
   identifier?: string;
-  /** Not sent by the API: use `name`. Kept until WordEditorPage stops reading it. */
-  derivativeTypeName?: string;
   value: string | null;
   autoValue?: string | null;
   userModified?: boolean;
@@ -42,6 +42,12 @@ export interface Word {
   relations?: Array<{ attributeId: string; relatedWordId: string }>;
   inapplicableOverrides?: InapplicableOverride[];
   derivativeIssues?: DerivativeIssue[];
+}
+
+/** What a create or update returns: the saved word, without what only GET adds. */
+export interface SavedWord extends Omit<Word, 'relations' | 'inapplicableOverrides'> {
+  derivativeIssues: DerivativeIssue[];
+  validation: { warnings: WordValidationError[] };
 }
 
 export interface WordListItem {
@@ -85,8 +91,25 @@ export interface WordVersionSummary {
   createdAt: string;
 }
 
+/** A derivative row as a version stored it. It carries no type name. */
+export interface WordSnapshotDerivative {
+  derivativeTypeId: string;
+  value: string | null;
+  autoValue?: string | null;
+  userModified?: boolean;
+  /** False when the word didn't qualify for the type then. Absent in older snapshots. */
+  applicable?: boolean;
+}
+
+export interface WordSnapshot {
+  attributeValues?: Record<string, unknown>;
+  /** Absent in older snapshots. */
+  attributeValuesById?: Record<string, unknown>;
+  derivatives?: WordSnapshotDerivative[];
+}
+
 export interface WordVersion extends WordVersionSummary {
-  snapshot: Word;
+  snapshot: WordSnapshot;
 }
 
 export interface WordRestoreResult {
@@ -95,7 +118,7 @@ export interface WordRestoreResult {
   /** What the version held that could not be brought back. */
   droppedValues: Array<{ key: string; reason: string }>;
   derivativeIssues: DerivativeIssue[];
-  validation: { warnings: unknown[] };
+  validation: { warnings: WordValidationError[] };
 }
 
 export interface RegenerationStatus {
@@ -118,67 +141,30 @@ export type SearchConditionNode =
 
 export interface SearchQuery {
   text?: string;
-  /** A tree, or a list of entries combined by `logic`. */
-  conditions?: SearchConditionNode | SearchCondition[];
-  logic?: SearchLogic;
+  conditions?: SearchConditionNode;
   sort?: { field: string; order: 'asc' | 'desc' };
   offset?: number;
   limit?: number;
 }
 
-/** An entry as the advanced search builder produces it. */
-export interface SearchCondition {
-  type: 'attribute' | 'derivative' | 'group';
-  field?: string;
-  operator?: string;
-  value?: unknown;
-  children?: SearchCondition[];
-  logic?: SearchLogic;
+/** Word lists hold every word's values: refresh them after any word changes. */
+export function invalidateWordLists(queryClient: QueryClient, projectId: string) {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['words-search', projectId] }),
+    queryClient.invalidateQueries({ queryKey: ['words-list', projectId] }),
+  ]);
 }
 
-const NO_VALUE_OPERATORS = new Set(['is_empty', 'is_not_empty']);
-
-function isFilledIn(value: unknown): boolean {
-  return value !== undefined && value !== null && value !== '';
-}
-
-/**
- * Converts builder entries into the tree. An entry still being filled in isn't a
- * filter yet, and sending it would get a 400 while the user is typing the value.
- */
-function toConditionNode(entry: SearchCondition): SearchConditionNode | null {
-  if (entry.children) {
-    const children = entry.children
-      .map(toConditionNode)
-      .filter((child): child is SearchConditionNode => child !== null);
-    return children.length > 0 ? { logic: entry.logic ?? 'AND', children } : null;
-  }
-  if (entry.type === 'group' || !entry.field || !entry.operator) return null;
-  if (!NO_VALUE_OPERATORS.has(entry.operator)) {
-    const complete = Array.isArray(entry.value)
-      ? entry.value.length > 0 && entry.value.every(isFilledIn)
-      : isFilledIn(entry.value);
-    if (!complete) return null;
-  }
-  return { type: entry.type, field: entry.field, operator: entry.operator, value: entry.value };
-}
-
-export function toSearchBody({ conditions, logic, ...rest }: SearchQuery) {
-  if (!Array.isArray(conditions)) return { ...rest, conditions };
-  const root = toConditionNode({ type: 'group', logic: logic ?? 'AND', children: conditions });
-  return root ? { ...rest, conditions: root } : rest;
-}
-
-export async function getWords(projectId: string, params?: WordListParams) {
+export async function getWords(projectId: string, params?: WordListParams, signal?: AbortSignal) {
   const { data } = await apiClient.get<WordListResponse>(
     `/projects/${projectId}/words`,
-    { params },
+    { params, signal },
   );
   return data;
 }
 
 export async function createWord(projectId: string, payload: CreateWordData) {
-  const { data } = await apiClient.post<Word>(
+  const { data } = await apiClient.post<SavedWord>(
     `/projects/${projectId}/words`,
     payload,
   );
@@ -193,7 +179,7 @@ export async function getWord(projectId: string, id: string) {
 }
 
 export async function updateWord(projectId: string, id: string, payload: UpdateWordData) {
-  const { data } = await apiClient.put<Word>(
+  const { data } = await apiClient.put<SavedWord>(
     `/projects/${projectId}/words/${id}`,
     payload,
   );
@@ -263,15 +249,22 @@ export async function resetDerivative(
   wordId: string,
   derivativeTypeId: string,
 ) {
-  await apiClient.delete(
+  const { data } = await apiClient.delete<{
+    success: boolean;
+    value: string | null;
+    userModified: boolean;
+    derivativeIssues: DerivativeIssue[];
+  }>(
     `/projects/${projectId}/words/${wordId}/derivatives/${derivativeTypeId}/override`,
   );
+  return data;
 }
 
-export async function searchWords(projectId: string, query: SearchQuery) {
+export async function searchWords(projectId: string, query: SearchQuery, signal?: AbortSignal) {
   const { data } = await apiClient.post<WordListResponse>(
     `/projects/${projectId}/words/search`,
-    toSearchBody(query),
+    query,
+    { signal },
   );
   return data;
 }

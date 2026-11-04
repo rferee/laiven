@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useLocation, useParams, useNavigate } from 'react-router-dom';
+import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ActionIcon,
   Alert,
@@ -47,8 +47,8 @@ import {
   IconRestore,
   IconTrash,
 } from '@tabler/icons-react';
-import { getAttributes, type Attribute } from '@/api/attributes';
-import { getDerivativeTypes, type DerivativeType } from '@/api/derivative-types';
+import type { Attribute } from '@/api/attributes';
+import type { DerivativeType } from '@/api/derivative-types';
 import {
   getWord,
   createWord,
@@ -56,23 +56,27 @@ import {
   deleteWord,
   getWordVersions,
   getWordVersion,
+  invalidateWordLists,
   restoreWordVersion,
   setDerivativeValue,
   resetDerivative,
+  type DerivativeIssue,
   type Word,
+  type WordRestoreResult,
+  type WordSnapshot,
   type WordVersion,
   type WordVersionSummary,
   type DerivativeValue,
 } from '@/api/words';
 import {
   validateWordLive,
+  type WordValidationError,
   type WordValidationResponse as LiveValidationResult,
 } from '@/api/words-validate';
 import LoadErrorAlert from '@/components/LoadErrorAlert';
-
-function formatTimestamp(ts: string): string {
-  return new Date(ts).toLocaleString();
-}
+import { formatAttributeValue, formatDateTime } from '@/utils/format';
+import { getApiErrorCode, getApiErrorMessage, getApiErrorStatus } from '@/utils/errors';
+import { useAttributes, useDerivativeTypes } from '@/hooks/useProjectConfig';
 
 function changeTypeBadgeColor(ct: string): string {
   switch (ct) {
@@ -93,11 +97,58 @@ function changeTypeLabel(ct: string): string {
   return ct === 'cascade' ? 'auto-update' : ct;
 }
 
-function formatValue(val: unknown): string {
-  if (val === null || val === undefined) return '';
-  if (typeof val === 'boolean') return val ? 'Yes' : 'No';
-  if (Array.isArray(val)) return val.join(', ');
-  return String(val);
+/** The validation problems of a failed save or restore, from the response body. */
+function responseIssues(err: unknown): {
+  errors?: WordValidationError[];
+  warnings?: WordValidationError[];
+} {
+  const body = (err as { response?: { data?: unknown } })?.response?.data;
+  return typeof body === 'object' && body !== null ? body : {};
+}
+
+/**
+ * Sorts validation issues by the form field each one belongs to: a rule names
+ * the attributes it read, a built-in check names its attribute. Issues that
+ * reach no field on this form are returned apart, since nothing can highlight them.
+ */
+function issuesToFieldMap(
+  issues: WordValidationError[],
+  attributeIdToIdentifier: Map<string, string>,
+  fallbackMessage: string,
+): { fields: Record<string, string>; unattributed: string[] } {
+  const identifiers = new Set(attributeIdToIdentifier.values());
+  const fields: Record<string, string> = {};
+  const unattributed: string[] = [];
+  for (const issue of issues) {
+    const label = `${issue.ruleName}: ${issue.message || fallbackMessage}`;
+    const keys = new Set(issue.touchedAttributes ?? []);
+    if (issue.attributeId) {
+      keys.add(attributeIdToIdentifier.get(issue.attributeId) ?? issue.attributeId);
+    }
+    const onForm = [...keys].filter((key) => identifiers.has(key));
+    if (onForm.length === 0) unattributed.push(label);
+    for (const key of onForm) {
+      if (!fields[key]) fields[key] = label;
+    }
+  }
+  return { fields, unattributed };
+}
+
+/** Whether a draft value would be stored as the saved one: the server trims and normalizes text. */
+function sameStoredValue(draft: unknown, saved: unknown): boolean {
+  const canonical = (value: unknown) =>
+    typeof value === 'string' ? value.normalize('NFC').trim() : value;
+  return valuesEqual(canonical(draft), canonical(saved));
+}
+
+/** A version's values by today's identifiers. Older snapshots only hold identifiers. */
+function snapshotValues(snapshot: WordSnapshot, attributes: Attribute[]): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const attr of attributes) {
+    values[attr.identifier] =
+      snapshot.attributeValuesById?.[attr.id] ?? snapshot.attributeValues?.[attr.identifier];
+  }
+  return values;
 }
 
 interface AttributeFieldProps {
@@ -174,7 +225,8 @@ function AttributeField({
           <NumberInput
             label={label}
             description={description}
-            value={typeof value === 'number' ? value : ''}
+            // A partly typed number such as "-" has to stay in the box.
+            value={typeof value === 'number' || typeof value === 'string' ? value : ''}
             onChange={(val) =>
               onChange(attribute.identifier, val === '' ? null : val)
             }
@@ -240,26 +292,18 @@ function AttributeField({
 
       case 'multiple-relation':
         return (
-          <TextInput
+          <MultipleRelationInput
             label={label}
             description={
               description
                 ? `${description} (Comma-separated word IDs)`
                 : 'Comma-separated word IDs'
             }
-            value={Array.isArray(value) ? (value as string[]).join(', ') : ''}
-            onChange={(e) => {
-              const raw = e.currentTarget.value;
-              const ids = raw
-                .split(',')
-                .map((s) => s.trim())
-                .filter(Boolean);
-              onChange(attribute.identifier, ids.length > 0 ? ids : []);
-            }}
+            value={value}
+            onChange={(ids) => onChange(attribute.identifier, ids)}
             onBlur={handleBlur}
             error={error}
             disabled={disabled}
-            placeholder="id1, id2, ..."
           />
         );
 
@@ -289,73 +333,174 @@ function AttributeField({
   );
 }
 
+function parseWordIds(text: string): string[] {
+  return text
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+}
+
+interface MultipleRelationInputProps {
+  label: React.ReactNode;
+  description: string;
+  value: unknown;
+  onChange: (ids: string[] | null) => void;
+  onBlur: () => void;
+  error?: string;
+  disabled?: boolean;
+}
+
+function MultipleRelationInput({
+  label,
+  description,
+  value,
+  onChange,
+  onBlur,
+  error,
+  disabled,
+}: MultipleRelationInputProps) {
+  const ids = Array.isArray(value) ? (value as string[]) : [];
+  // The box keeps what was typed, such as the comma before the next ID.
+  const [text, setText] = useState(ids.join(', '));
+
+  // Follow a value set from elsewhere: a saved word, a restore, a past version.
+  const idsKey = ids.join(',');
+  useEffect(() => {
+    setText((current) => (parseWordIds(current).join(',') === idsKey ? current : idsKey.replaceAll(',', ', ')));
+  }, [idsKey]);
+
+  return (
+    <TextInput
+      label={label}
+      description={description}
+      value={text}
+      onChange={(e) => {
+        const raw = e.currentTarget.value;
+        setText(raw);
+        const parsed = parseWordIds(raw);
+        onChange(parsed.length > 0 ? parsed : null);
+      }}
+      onBlur={onBlur}
+      error={error}
+      disabled={disabled}
+      placeholder="id1, id2, ..."
+    />
+  );
+}
+
 interface DerivativeRowProps {
-  derivativeType: DerivativeType;
+  derivativeTypeId: string;
+  name: string;
   derivativeValue: DerivativeValue | undefined;
   projectId: string;
   wordId: string;
-  onUpdate: () => void;
+  onUpdate?: (issues: DerivativeIssue[]) => Promise<unknown>;
+  /** A past version: nothing here can change the word. */
+  readOnly?: boolean;
+  /** A value the word doesn't currently qualify to show. It can be reset, not edited. */
+  notApplicable?: boolean;
 }
 
 function DerivativeRow({
-  derivativeType,
+  derivativeTypeId,
+  name,
   derivativeValue,
   projectId,
   wordId,
   onUpdate,
+  readOnly = false,
+  notApplicable = false,
 }: DerivativeRowProps) {
-  const [editValue, setEditValue] = useState(derivativeValue?.value ?? '');
+  const currentValue = derivativeValue?.value ?? '';
+  const [editValue, setEditValue] = useState(currentValue);
   const [isEditing, setIsEditing] = useState(false);
 
+  // Follow the stored value, except over text being typed.
   useEffect(() => {
-    setEditValue(derivativeValue?.value ?? '');
-  }, [derivativeValue?.value]);
+    if (!isEditing) setEditValue(currentValue);
+  }, [currentValue, isEditing]);
 
   const setValueMutation = useMutation({
-    mutationFn: () =>
-      setDerivativeValue(projectId, wordId, derivativeType.id, editValue),
-    onSuccess: () => {
-      notifications.show({
-        title: 'Derivative Updated',
-        message: `${derivativeType.name} value saved.`,
-        color: 'green',
-        icon: <IconCheck size={16} />,
-      });
+    mutationFn: (value: string) =>
+      setDerivativeValue(projectId, wordId, derivativeTypeId, value),
+    onSuccess: async (result) => {
+      if (result.applicable === false) {
+        notifications.show({
+          title: 'Saved, but not shown',
+          message: `This word doesn't qualify for ${name} right now. The value is kept and comes back when it does.`,
+          color: 'sunset',
+          icon: <IconAlertTriangle size={16} />,
+          autoClose: false,
+        });
+      } else {
+        notifications.show({
+          title: 'Derivative Updated',
+          message: `${name} value saved.`,
+          color: 'green',
+          icon: <IconCheck size={16} />,
+        });
+      }
+      await onUpdate?.(result.derivativeIssues ?? []);
       setIsEditing(false);
-      onUpdate();
     },
-    onError: () => {
+    onError: (err) => {
       notifications.show({
         title: 'Error',
-        message: 'Failed to update derivative value.',
+        message: getApiErrorMessage(err, 'Failed to update derivative value.'),
         color: 'red',
       });
     },
   });
 
   const resetMutation = useMutation({
-    mutationFn: () => resetDerivative(projectId, wordId, derivativeType.id),
-    onSuccess: () => {
+    mutationFn: () => resetDerivative(projectId, wordId, derivativeTypeId),
+    onSuccess: async (result) => {
       notifications.show({
         title: 'Reset',
-        message: `${derivativeType.name} reset to auto-generated value.`,
+        message: `${name} reset to auto-generated value.`,
         color: 'blue',
         icon: <IconRefresh size={16} />,
       });
+      await onUpdate?.(result.derivativeIssues ?? []);
       setIsEditing(false);
-      onUpdate();
     },
-    onError: () => {
+    onError: (err) => {
       notifications.show({
         title: 'Error',
-        message: 'Failed to reset derivative value.',
+        message: getApiErrorMessage(err, 'Failed to reset derivative value.'),
         color: 'red',
       });
     },
   });
 
+  const closeEditor = () => {
+    setIsEditing(false);
+    setEditValue(currentValue);
+  };
+
   const handleSave = () => {
-    setValueMutation.mutate();
+    // Saving pins the value as a manual edit, so only a real change may do that.
+    const value = editValue.normalize('NFC').trim();
+    if (value === currentValue) {
+      closeEditor();
+      return;
+    }
+    if (value === '') {
+      modals.openConfirmModal({
+        title: 'Save Empty Value',
+        centered: true,
+        children: (
+          <Text size="sm">
+            Save &quot;{name}&quot; as empty? It will stay empty and stop following
+            the auto-generated value until you reset it.
+          </Text>
+        ),
+        labels: { confirm: 'Save Empty', cancel: 'Cancel' },
+        onConfirm: () => setValueMutation.mutate(value),
+      });
+      return;
+    }
+    setValueMutation.mutate(value);
   };
 
   const handleReset = () => {
@@ -364,7 +509,7 @@ function DerivativeRow({
       centered: true,
       children: (
         <Text size="sm">
-          Reset &quot;{derivativeType.name}&quot; to its auto-generated value?
+          Reset &quot;{name}&quot; to its auto-generated value?
           Your manual edit will be lost.
         </Text>
       ),
@@ -383,8 +528,13 @@ function DerivativeRow({
         <Group justify="space-between" align="center">
           <Group gap="xs">
             <Text size="sm" fw={600}>
-              {derivativeType.name}
+              {name}
             </Text>
+            {notApplicable && (
+              <Badge size="xs" variant="light" color="gray">
+                Not applicable
+              </Badge>
+            )}
             {isUserModified && (
               <Tooltip
                 label={suggestedValue ? `Auto: ${suggestedValue}` : 'Manually edited'}
@@ -403,7 +553,7 @@ function DerivativeRow({
             )}
           </Group>
           <Group gap="xs">
-            {isUserModified && (
+            {isUserModified && !readOnly && (
               <Tooltip label="Reset to auto-generated value">
                 <ActionIcon
                   variant="subtle"
@@ -419,7 +569,11 @@ function DerivativeRow({
           </Group>
         </Group>
 
-        {isEditing ? (
+        {readOnly || notApplicable ? (
+          <Text size="sm" c={derivativeValue?.value ? undefined : 'dimmed'}>
+            {derivativeValue?.value || '(empty)'}
+          </Text>
+        ) : isEditing ? (
           <Group gap="xs" align="flex-end">
             <TextInput
               value={editValue}
@@ -439,10 +593,7 @@ function DerivativeRow({
               size="xs"
               variant="subtle"
               color="gray"
-              onClick={() => {
-                setIsEditing(false);
-                setEditValue(derivativeValue?.value ?? '');
-              }}
+              onClick={closeEditor}
             >
               Cancel
             </Button>
@@ -464,6 +615,9 @@ function DerivativeRow({
     </Paper>
   );
 }
+
+/** Snapshots store no type names, and a deleted type is gone from the list that has them. */
+const DELETED_TYPE_LABEL = 'Deleted type';
 
 interface VersionDiffProps {
   leftVersion: WordVersion | null;
@@ -524,8 +678,8 @@ function valuesEqual(a: unknown, b: unknown): boolean {
 // field-name column (which has no tint). Keeps all three text columns at the
 // same horizontal inset regardless of whether the row is highlighted.
 function diffCellBackground(tone: 'before' | 'after' | 'neutral'): string | undefined {
-  if (tone === 'before') return 'rgba(229, 103, 103, 0.08)'; // dragon red, subtle
-  if (tone === 'after') return 'rgba(151, 212, 125, 0.08)'; // elven green, subtle
+  if (tone === 'before') return 'color-mix(in srgb, var(--mantine-color-red-4) 8%, transparent)';
+  if (tone === 'after') return 'color-mix(in srgb, var(--mantine-color-green-4) 8%, transparent)';
   return undefined;
 }
 
@@ -538,14 +692,14 @@ function DiffValueContent({ value }: { value: unknown }) {
     );
   }
 
-  const formatted = formatValue(value);
+  const formatted = formatAttributeValue(value);
   const isLong = formatted.length > 40;
 
   return (
     <Text
       size="sm"
       style={{
-        color: '#D3D3D3',
+        color: 'var(--mantine-color-dark-1)',
         wordBreak: 'break-word',
         whiteSpace: isLong ? 'pre-wrap' : undefined,
       }}
@@ -617,8 +771,8 @@ function VersionDiff({
     beforeVersion = leftVersion ?? rightVersion;
   }
 
-  const beforeSnap = beforeVersion?.snapshot ?? ({} as WordVersion['snapshot']);
-  const afterSnap = afterVersion?.snapshot ?? ({} as WordVersion['snapshot']);
+  const beforeSnap: WordSnapshot = beforeVersion?.snapshot ?? {};
+  const afterSnap: WordSnapshot = afterVersion?.snapshot ?? {};
 
   const beforeAttrs = beforeSnap.attributeValues ?? {};
   const afterAttrs = afterSnap.attributeValues ?? {};
@@ -673,13 +827,12 @@ function VersionDiff({
     });
   }
 
-  const beforeDerivs = beforeSnap.derivatives ?? [];
-  const afterDerivs = afterSnap.derivatives ?? [];
+  // A value kept for a type the word didn't qualify for wasn't showing at that version.
+  const beforeDerivs = (beforeSnap.derivatives ?? []).filter((d) => d.applicable !== false);
+  const afterDerivs = (afterSnap.derivatives ?? []).filter((d) => d.applicable !== false);
 
-  const derivMapBefore = new Map<string, DerivativeValue>();
-  for (const d of beforeDerivs) derivMapBefore.set(d.derivativeTypeId, d);
-  const derivMapAfter = new Map<string, DerivativeValue>();
-  for (const d of afterDerivs) derivMapAfter.set(d.derivativeTypeId, d);
+  const derivMapBefore = new Map(beforeDerivs.map((d) => [d.derivativeTypeId, d]));
+  const derivMapAfter = new Map(afterDerivs.map((d) => [d.derivativeTypeId, d]));
 
   const derivIds = new Set<string>([
     ...derivMapBefore.keys(),
@@ -704,12 +857,7 @@ function VersionDiff({
     // in the current derivativeTypes list — nothing meaningful to show.
     if (!before && !after) continue;
 
-    const dtFromTypes = derivativeTypes.find((dt) => dt.id === dtId);
-    const dtName =
-      dtFromTypes?.name ??
-      before?.derivativeTypeName ??
-      after?.derivativeTypeName ??
-      dtId;
+    const dtName = derivativeTypes.find((dt) => dt.id === dtId)?.name ?? DELETED_TYPE_LABEL;
 
     let status: DiffStatus;
     if (valuesEqual(beforeVal, afterVal)) {
@@ -797,7 +945,7 @@ function VersionDiff({
                   <DiffValueContent value={row.before} />
                 </Table.Td>
                 <Table.Td style={{ textAlign: 'center' }}>
-                  <ThemeIcon variant="light" color="gray" size="sm" radius="xl">
+                  <ThemeIcon variant="light" color="gray" size="sm">
                     <IconArrowRight size={12} />
                   </ThemeIcon>
                 </Table.Td>
@@ -834,42 +982,92 @@ function VersionDiff({
 
 interface ValidationPanelProps {
   liveValidation: LiveValidationResult | null;
+  /** The last request failed, so nothing is known about the current values. */
+  failed: boolean;
+  /** The values changed since the result on screen was computed. */
+  checking: boolean;
+  /** A past version is on screen, and the result describes the form behind it. */
+  notApplicable: boolean;
+  onRetry: () => void;
   onNavigateRule: (ruleId: string) => void;
 }
 
 function ValidationPanel({
   liveValidation,
+  failed,
+  checking,
+  notApplicable,
+  onRetry,
   onNavigateRule,
 }: ValidationPanelProps) {
   const ruleResults = liveValidation?.ruleResults ?? [];
+  // Required, Unique and value checks aren't rules, and only appear as issues.
+  const checkErrors = (liveValidation?.errors ?? []).filter((issue) => !issue.ruleId);
+  const checkWarnings = (liveValidation?.warnings ?? []).filter((issue) => !issue.ruleId);
   const passingCount = ruleResults.filter((r) => r.pass).length;
-  const failingCount = ruleResults.filter((r) => !r.pass && r.required).length;
-  const warningCount = ruleResults.filter((r) => !r.pass && !r.required).length;
+  const failingCount =
+    ruleResults.filter((r) => !r.pass && r.required).length + checkErrors.length;
+  const warningCount =
+    ruleResults.filter((r) => !r.pass && !r.required).length + checkWarnings.length;
 
   const header = (
     <Group justify="space-between" align="center" wrap="nowrap">
-      <Text size="sm" fw={600} tt="uppercase" c="dimmed">
-        Validation
-      </Text>
-      <Group gap={4} wrap="nowrap">
-        <Badge color="green" variant="light" size="xs">
-          {passingCount}
-        </Badge>
-        {failingCount > 0 && (
-          <Badge color="red" variant="light" size="xs">
-            {failingCount}
-          </Badge>
-        )}
-        {warningCount > 0 && (
-          <Badge color="sunset" variant="light" size="xs">
-            {warningCount}
-          </Badge>
-        )}
+      <Group gap="xs" wrap="nowrap">
+        <Text size="sm" fw={600} tt="uppercase" c="dimmed">
+          Validation
+        </Text>
+        {checking && !notApplicable && <Loader size={12} color="gray" />}
       </Group>
+      {!notApplicable && !failed && (
+        <Group gap={4} wrap="nowrap">
+          <Badge color="green" variant="light" size="xs">
+            {passingCount}
+          </Badge>
+          {failingCount > 0 && (
+            <Badge color="red" variant="light" size="xs">
+              {failingCount}
+            </Badge>
+          )}
+          {warningCount > 0 && (
+            <Badge color="sunset" variant="light" size="xs">
+              {warningCount}
+            </Badge>
+          )}
+        </Group>
+      )}
     </Group>
   );
 
-  if (liveValidation === null || ruleResults.length === 0) {
+  if (notApplicable) {
+    return (
+      <Stack gap="xs">
+        {header}
+        <Text size="xs" c="dimmed">
+          Past versions aren&apos;t validated.
+        </Text>
+      </Stack>
+    );
+  }
+
+  if (failed) {
+    return (
+      <Stack gap="xs">
+        {header}
+        <Text size="xs" c="red">
+          Validation is unavailable, so the current values haven&apos;t been checked.
+          Saving still checks them.
+        </Text>
+        <Button variant="light" size="compact-xs" onClick={onRetry} style={{ alignSelf: 'flex-start' }}>
+          Try Again
+        </Button>
+      </Stack>
+    );
+  }
+
+  if (
+    liveValidation === null ||
+    (ruleResults.length === 0 && checkErrors.length === 0 && checkWarnings.length === 0)
+  ) {
     return (
       <Stack gap="xs">
         {header}
@@ -884,8 +1082,37 @@ function ValidationPanel({
     <Stack gap="xs">
       {header}
       <Stack gap="xs">
+        {[...checkErrors, ...checkWarnings].map((issue) => (
+          <Paper
+            key={`${issue.ruleName}:${issue.attributeId}:${issue.message}`}
+            p={6}
+            withBorder
+            radius={0}
+          >
+            <Group align="center" gap={6} wrap="nowrap">
+              {issue.required ? (
+                <IconCircleX size={18} color="var(--mantine-color-red-6)" />
+              ) : (
+                <IconAlertTriangle size={18} color="var(--mantine-color-sunset-5)" />
+              )}
+              <Text size="sm" fw={500}>
+                {issue.ruleName}
+              </Text>
+            </Group>
+            {issue.message && (
+              <Text size="xs" c="dimmed" mt={2} ml={22}>
+                {issue.message}
+              </Text>
+            )}
+          </Paper>
+        ))}
         {ruleResults.map((rule) => {
-            const icon = rule.pass ? (
+            const icon = rule.status === 'error' ? (
+              <IconAlertCircle
+                size={18}
+                color={`var(--mantine-color-${rule.required ? 'red-6' : 'sunset-5'})`}
+              />
+            ) : rule.pass ? (
               <IconCircleCheck
                 size={18}
                 color="var(--mantine-color-green-6)"
@@ -951,9 +1178,12 @@ export default function WordEditorPage() {
     wordId: string;
   }>();
   const navigate = useNavigate();
+  const location = useLocation();
   const queryClient = useQueryClient();
 
   const isNew = !wordId || wordId === 'new';
+  // Back to the list as it was left, with its search and filters.
+  const listPath = `/projects/${projectId}${(location.state as { listSearch?: string } | null)?.listSearch ?? ''}`;
 
   const [attributeValues, setAttributeValues] = useState<
     Record<string, unknown>
@@ -963,7 +1193,7 @@ export default function WordEditorPage() {
     {},
   );
   const [formDirty, setFormDirty] = useState(false);
-  const [formInitialised, setFormInitialised] = useState(false);
+  const [formInitialised, setFormInitialised] = useState(isNew);
   // Suppress per-field error/warning rendering on initial mount. Only show an
   // attribute's error/warning once the user has interacted with that field
   // (blur) or attempted to submit the form.
@@ -971,9 +1201,22 @@ export default function WordEditorPage() {
   const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>(
     {},
   );
+  // Counts edits, so a finished save can tell whether the form has moved on from
+  // what it submitted.
+  const draftVersionRef = useRef(0);
+  // The stored revision this draft started from, sent with a save so that someone
+  // else's change in between is refused rather than overwritten. It only moves when
+  // the draft takes in that revision: a refetch alone doesn't make the draft newer.
+  const baseRevisionRef = useRef<number | undefined>(undefined);
+  const formWordIdRef = useRef(wordId);
+  const [saveConflict, setSaveConflict] = useState(false);
+  const [derivativeIssues, setDerivativeIssues] = useState<DerivativeIssue[]>([]);
 
   const [liveValidation, setLiveValidation] =
     useState<LiveValidationResult | null>(null);
+  const [validatedValues, setValidatedValues] = useState<Record<string, unknown> | null>(null);
+  const [validationFailed, setValidationFailed] = useState(false);
+  const [validationRetries, setValidationRetries] = useState(0);
   const liveValidationRequestIdRef = useRef<number>(0);
 
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -984,22 +1227,19 @@ export default function WordEditorPage() {
   const [diffRightId, setDiffRightId] = useState<string | null>(null);
   const [derivativesExpanded, setDerivativesExpanded] = useState(true);
 
-  const { data: attributesData, isLoading: attributesLoading } = useQuery({
-    queryKey: ['attributes', projectId],
-    queryFn: () => getAttributes(projectId!),
-    enabled: !!projectId,
-  });
+  const {
+    data: attributesData,
+    isLoading: attributesLoading,
+    refetch: refetchAttributes,
+  } = useAttributes(projectId);
 
-  const { data: derivativeTypesData } = useQuery({
-    queryKey: ['derivative-types', projectId],
-    queryFn: () => getDerivativeTypes(projectId!),
-    enabled: !!projectId,
-  });
+  const { data: derivativeTypesData, isError: derivativeTypesFailed } = useDerivativeTypes(projectId);
 
   const {
     data: wordData,
     isLoading: wordLoading,
     error: wordError,
+    errorUpdatedAt: wordErrorUpdatedAt,
     refetch: refetchWord,
   } = useQuery({
     queryKey: ['word', projectId, wordId],
@@ -1007,13 +1247,26 @@ export default function WordEditorPage() {
     enabled: !!projectId && !!wordId && !isNew,
   });
 
-  const { data: versionsData, refetch: refetchVersions } = useQuery({
+  const {
+    data: versionsData,
+    isError: versionsFailed,
+    hasNextPage: hasMoreVersions,
+    isFetchingNextPage: loadingMoreVersions,
+    fetchNextPage: fetchMoreVersions,
+    refetch: refetchVersions,
+  } = useInfiniteQuery({
     queryKey: ['word-versions', projectId, wordId],
-    queryFn: () => getWordVersions(projectId!, wordId!),
+    queryFn: ({ pageParam }) => getWordVersions(projectId!, wordId!, { cursor: pageParam }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: !!projectId && !!wordId && !isNew,
   });
 
-  const { data: viewedVersion } = useQuery({
+  const {
+    data: viewedVersion,
+    isError: viewedVersionFailed,
+    refetch: refetchViewedVersion,
+  } = useQuery({
     queryKey: ['word-version', projectId, wordId, selectedVersionId],
     queryFn: () => getWordVersion(projectId!, wordId!, selectedVersionId!),
     enabled: !!projectId && !!wordId && !!selectedVersionId && !isNew,
@@ -1031,30 +1284,75 @@ export default function WordEditorPage() {
     enabled: !!diffRightId && !!projectId && !!wordId,
   });
 
-  const attributes = attributesData?.items ?? [];
+  const attributes = useMemo(() => attributesData?.items ?? [], [attributesData]);
   const derivativeTypes = derivativeTypesData?.items ?? [];
-  const versions = versionsData?.items ?? [];
+  const versions = useMemo(
+    () => versionsData?.pages.flatMap((page) => page.items) ?? [],
+    [versionsData],
+  );
+
+  // The form belongs to one word. Creating a word keeps its form, as the draft
+  // simply carries on; moving to any other word starts over.
+  useEffect(() => {
+    if (formWordIdRef.current === wordId) return;
+    formWordIdRef.current = wordId;
+    draftVersionRef.current += 1;
+    baseRevisionRef.current = undefined;
+    setAttributeValues({});
+    setFormDirty(false);
+    setFormInitialised(!wordId || wordId === 'new');
+    setFieldErrors({});
+    setFieldWarnings({});
+    setHasAttemptedSubmit(false);
+    setTouchedFields({});
+    setSaveConflict(false);
+    setDerivativeIssues([]);
+    setLiveValidation(null);
+    setSelectedVersionId(null);
+    setDiffLeftId(null);
+    setDiffRightId(null);
+  }, [wordId]);
 
   useEffect(() => {
     if (wordData && !formDirty) {
       setAttributeValues(wordData.attributeValues ?? {});
+      baseRevisionRef.current = wordData.revision;
       setFormInitialised(true);
     }
   }, [wordData, formDirty]);
 
-  // For new words, mark the form as initialised immediately so that live
-  // validation can start running against the empty attribute set.
+  // A failed refresh says nothing about the word on screen, and whatever is being
+  // typed into it matters more. Only a word that never loaded blocks the page.
   useEffect(() => {
-    if (isNew) {
-      setFormInitialised(true);
+    if (wordError && wordData) {
+      notifications.show({
+        id: 'word-refresh-failed',
+        title: 'Could not refresh this word',
+        message: getApiErrorMessage(
+          wordError,
+          'You can keep editing, but what you see may be out of date.',
+        ),
+        color: 'red',
+      });
     }
-  }, [isNew]);
+  }, [wordErrorUpdatedAt]);
+
+  // An unset switch reads No, so No is what it means when validating and saving.
+  const submittedValues = useMemo(() => {
+    const values = { ...attributeValues };
+    for (const attr of attributes) {
+      if (attr.type === 'boolean' && values[attr.identifier] == null) {
+        values[attr.identifier] = false;
+      }
+    }
+    return values;
+  }, [attributeValues, attributes]);
 
 
   // Live validation: debounce 300ms, cancel previous request via AbortController,
   // and discard stale responses via a monotonic request counter.
   useEffect(() => {
-    if (!projectId || !formInitialised) {
+    if (!projectId || !formInitialised || !attributesData) {
       return;
     }
 
@@ -1066,7 +1364,7 @@ export default function WordEditorPage() {
       validateWordLive(
         projectId,
         {
-          attributeValues,
+          attributeValues: submittedValues,
           ...(isNew ? {} : { excludeWordId: wordId }),
         },
         controller.signal,
@@ -1074,10 +1372,17 @@ export default function WordEditorPage() {
         .then((result) => {
           if (requestId === liveValidationRequestIdRef.current) {
             setLiveValidation(result);
+            setValidatedValues(submittedValues);
+            setValidationFailed(false);
           }
         })
         .catch(() => {
-          // Aborted or failed — ignore silently.
+          if (controller.signal.aborted || requestId !== liveValidationRequestIdRef.current) {
+            return;
+          }
+          // An old result would read as a verdict on values it never saw.
+          setLiveValidation(null);
+          setValidationFailed(true);
         });
     }, 300);
 
@@ -1085,7 +1390,7 @@ export default function WordEditorPage() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [projectId, wordId, isNew, attributeValues, formInitialised]);
+  }, [projectId, wordId, isNew, submittedValues, formInitialised, attributesData, validationRetries]);
 
   // Build a lookup from attribute id → identifier so we can map server
   // attribute-level errors back to our form's identifier-keyed field state.
@@ -1101,44 +1406,22 @@ export default function WordEditorPage() {
   // validation is the primary source while editing; post-save field state
   // supplements it on failure.
   const displayedErrors = useMemo<Record<string, string>>(() => {
-    const out: Record<string, string> = {};
-    if (liveValidation) {
-      for (const err of liveValidation.errors) {
-        const msg = err.message || `${err.ruleName}: Validation failed`;
-        const label = err.message ? `${err.ruleName}: ${err.message}` : msg;
-        if (err.attributeId) {
-          const identifier =
-            attributeIdToIdentifier.get(err.attributeId) ?? err.attributeId;
-          if (!out[identifier]) out[identifier] = label;
-        }
-        for (const touched of err.touchedAttributes) {
-          if (!out[touched]) out[touched] = label;
-        }
-      }
-    }
-    for (const [key, value] of Object.entries(fieldErrors)) {
-      if (!out[key]) out[key] = value;
-    }
-    return out;
+    const live = issuesToFieldMap(
+      liveValidation?.errors ?? [],
+      attributeIdToIdentifier,
+      'Validation failed',
+    ).fields;
+    return { ...fieldErrors, ...live };
   }, [liveValidation, fieldErrors, attributeIdToIdentifier]);
 
   const displayedWarnings = useMemo<Record<string, string>>(() => {
-    const out: Record<string, string> = {};
-    if (liveValidation) {
-      for (const warn of liveValidation.warnings) {
-        const label = warn.message
-          ? `${warn.ruleName}: ${warn.message}`
-          : `${warn.ruleName}: Warning`;
-        for (const touched of warn.touchedAttributes) {
-          if (!out[touched]) out[touched] = label;
-        }
-      }
-    }
-    for (const [key, value] of Object.entries(fieldWarnings)) {
-      if (!out[key]) out[key] = value;
-    }
-    return out;
-  }, [liveValidation, fieldWarnings]);
+    const live = issuesToFieldMap(
+      liveValidation?.warnings ?? [],
+      attributeIdToIdentifier,
+      'Warning',
+    ).fields;
+    return { ...fieldWarnings, ...live };
+  }, [liveValidation, fieldWarnings, attributeIdToIdentifier]);
 
   const primaryAttribute = attributes.length > 0 ? attributes[0] : null;
   const titleValue = primaryAttribute
@@ -1152,16 +1435,13 @@ export default function WordEditorPage() {
 
   const handleFieldChange = useCallback(
     (identifier: string, value: unknown) => {
+      draftVersionRef.current += 1;
       setAttributeValues((prev) => ({ ...prev, [identifier]: value }));
       setFormDirty(true);
-      setFieldErrors((prev) => {
-        if (prev[identifier]) {
-          const next = { ...prev };
-          delete next[identifier];
-          return next;
-        }
-        return prev;
-      });
+      // These came from a save of an earlier draft. Changing one field can settle
+      // an error shown on another, and live validation speaks for the new draft.
+      setFieldErrors((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+      setFieldWarnings((prev) => (Object.keys(prev).length > 0 ? {} : prev));
     },
     [],
   );
@@ -1197,119 +1477,109 @@ export default function WordEditorPage() {
   }, [displayedWarnings, touchedFields, hasAttemptedSubmit]);
 
   const saveMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: ({ values }: { values: Record<string, unknown>; draftVersion: number }) => {
       if (isNew) {
-        return createWord(projectId!, { attributeValues });
+        return createWord(projectId!, { attributeValues: values });
       }
-      return updateWord(projectId!, wordId!, { attributeValues });
+      return updateWord(projectId!, wordId!, {
+        attributeValues: values,
+        expectedRevision: baseRevisionRef.current,
+      });
     },
-    onSuccess: (data) => {
-      setFormDirty(false);
-      setFieldErrors({});
-      setFieldWarnings({});
+    onMutate: () =>
+      // A read already on its way predates this save and mustn't land after it.
+      queryClient.cancelQueries({ queryKey: ['word', projectId, wordId] }),
+    onSuccess: async (saved, { draftVersion }) => {
+      const { derivativeIssues: issues, validation, ...word } = saved;
+      const wordKey = ['word', projectId, word.id];
 
-      const responseData = data as Word & {
-        validation?: {
-          warnings?: Array<{
-            attributeId: string;
-            ruleName: string;
-            message?: string;
-          }>;
-        };
-      };
-      if (responseData.validation?.warnings) {
-        const warns: Record<string, string> = {};
-        for (const w of responseData.validation.warnings) {
-          const attr = attributes.find((a) => a.id === w.attributeId);
-          const key = attr?.identifier ?? w.attributeId;
-          warns[key] = `${w.ruleName}: ${w.message || 'Warning'}`;
-        }
-        setFieldWarnings(warns);
+      // Read while the save was out: older than the response in hand.
+      await queryClient.cancelQueries({ queryKey: wordKey });
+
+      // The cache takes the saved word before the form is told it's clean, so the
+      // form never sees the values from before the save.
+      queryClient.setQueryData<Word>(wordKey, (previous) => ({ ...previous, ...word }));
+      baseRevisionRef.current = word.revision;
+
+      setSaveConflict(false);
+      setDerivativeIssues(issues ?? []);
+
+      // Anything typed since the request left stays in the form, unsaved.
+      const hasNewerEdits = draftVersionRef.current !== draftVersion;
+      if (!hasNewerEdits) {
+        setFormDirty(false);
+        setFieldErrors({});
+        setFieldWarnings(
+          issuesToFieldMap(validation?.warnings ?? [], attributeIdToIdentifier, 'Warning').fields,
+        );
       }
 
       notifications.show({
         title: isNew ? 'Word Created' : 'Word Saved',
-        message: isNew
-          ? 'Word created successfully.'
-          : 'Changes saved successfully.',
+        message: hasNewerEdits
+          ? "Saved. What you've typed since then isn't saved yet."
+          : isNew
+            ? 'Word created successfully.'
+            : 'Changes saved successfully.',
         color: 'green',
         icon: <IconCheck size={16} />,
       });
-      queryClient.invalidateQueries({
-        queryKey: ['words-search', projectId],
-      });
-      queryClient.invalidateQueries({
-        queryKey: ['words-list', projectId],
-      });
+
+      void invalidateWordLists(queryClient, projectId!);
+      // Fills in what a save's response leaves out, such as relations.
+      void queryClient.invalidateQueries({ queryKey: wordKey });
+      void queryClient.invalidateQueries({ queryKey: ['word-versions', projectId, word.id] });
+
       if (isNew) {
-        navigate(`/projects/${projectId}/words/${data.id}`, { replace: true });
-      } else {
-        refetchWord();
-        refetchVersions();
+        formWordIdRef.current = word.id;
+        navigate(`/projects/${projectId}/words/${word.id}`, {
+          replace: true,
+          state: location.state,
+        });
       }
     },
-    onError: (err: unknown) => {
-      const axiosErr = err as {
-        response?: {
-          data?: {
-            errors?:
-              | Record<string, string>
-              | Array<{
-                  attributeId: string;
-                  ruleName: string;
-                  message?: string;
-                }>;
-            warnings?: Array<{
-              attributeId: string;
-              ruleName: string;
-              message?: string;
-            }>;
-            message?: string;
-          };
-        };
-      };
-
-      const serverErrors = axiosErr.response?.data?.errors;
-      const serverWarnings = axiosErr.response?.data?.warnings;
-
-      if (serverErrors) {
-        if (Array.isArray(serverErrors)) {
-          const errs: Record<string, string> = {};
-          for (const e of serverErrors) {
-            const attr = attributes.find((a) => a.id === e.attributeId);
-            const key = attr?.identifier ?? e.attributeId;
-            errs[key] = `${e.ruleName}: ${e.message || 'Validation failed'}`;
-          }
-          setFieldErrors(errs);
-        } else {
-          setFieldErrors(serverErrors);
-        }
-
-        if (serverWarnings) {
-          const warns: Record<string, string> = {};
-          for (const w of serverWarnings) {
-            const attr = attributes.find((a) => a.id === w.attributeId);
-            const key = attr?.identifier ?? w.attributeId;
-            warns[key] = `${w.ruleName}: ${w.message || 'Warning'}`;
-          }
-          setFieldWarnings(warns);
-        }
-
+    onError: (err: unknown, { draftVersion }) => {
+      // A 401 has already opened the sign-in dialog, and the draft is still here.
+      if (getApiErrorStatus(err) === 401) return;
+      if (getApiErrorCode(err) === 'WORD_CHANGED') {
+        setSaveConflict(true);
         notifications.show({
-          title: 'Validation Error',
-          message: 'Please fix the highlighted fields.',
-          color: 'yellow',
+          title: 'Not saved',
+          message: getApiErrorMessage(err, 'This word was changed by someone else.'),
+          color: 'red',
           icon: <IconAlertCircle size={16} />,
         });
-      } else {
+        return;
+      }
+
+      const { errors, warnings } = responseIssues(err);
+      if (!Array.isArray(errors)) {
         notifications.show({
           title: 'Error',
-          message:
-            axiosErr.response?.data?.message ??
-            'Failed to save word. Please try again.',
+          message: getApiErrorMessage(err, 'Failed to save word. Please try again.'),
           color: 'red',
         });
+        return;
       }
+
+      const mapped = issuesToFieldMap(errors, attributeIdToIdentifier, 'Validation failed');
+      // Field errors describe the submitted draft, and may not fit one edited since.
+      if (draftVersionRef.current === draftVersion) {
+        setFieldErrors(mapped.fields);
+        setFieldWarnings(
+          issuesToFieldMap(warnings ?? [], attributeIdToIdentifier, 'Warning').fields,
+        );
+      }
+      const notes = [
+        ...(Object.keys(mapped.fields).length > 0 ? ['Please fix the highlighted fields.'] : []),
+        ...mapped.unattributed,
+      ];
+      notifications.show({
+        title: 'Validation Error',
+        message: notes.join(' ') || 'The word did not pass validation.',
+        color: 'sunset',
+        icon: <IconAlertCircle size={16} />,
+      });
     },
   });
 
@@ -1322,67 +1592,114 @@ export default function WordEditorPage() {
         color: 'green',
         icon: <IconCheck size={16} />,
       });
-      queryClient.invalidateQueries({
-        queryKey: ['words-search', projectId],
-      });
-      queryClient.invalidateQueries({
-        queryKey: ['words-list', projectId],
-      });
-      navigate(`/projects/${projectId}/words`, { replace: true });
+      void invalidateWordLists(queryClient, projectId!);
+      navigate(listPath, { replace: true });
+      queryClient.removeQueries({ queryKey: ['word', projectId, wordId] });
     },
-    onError: () => {
+    onError: (err) => {
       notifications.show({
         title: 'Error',
-        message: 'Failed to delete word.',
+        message: getApiErrorMessage(err, 'Failed to delete word.'),
         color: 'red',
       });
     },
   });
 
+  // What a restore couldn't bring back, in the names the user knows.
+  const describeDroppedValue = ({ key, reason }: WordRestoreResult['droppedValues'][number]) => {
+    const name = key.startsWith('derivative:')
+      ? derivativeTypes.find((dt) => dt.id === key.slice('derivative:'.length))?.name ?? 'A derivative'
+      : attributes.find((attr) => attr.id === key || attr.identifier === key)?.name ?? key;
+    return `${name}: ${reason}`;
+  };
+
+  // Restore version mutation
   const restoreMutation = useMutation({
     mutationFn: (versionId: string) =>
       restoreWordVersion(projectId!, wordId!, versionId),
-    onSuccess: () => {
+    onSuccess: async (result) => {
+      // The restored word is in the cache before the form lets go of its draft, so
+      // the form goes straight to it. Fields are disabled until then.
+      await refetchWord();
+      draftVersionRef.current += 1;
+      setSelectedVersionId(null);
+      setFormDirty(false);
+      setSaveConflict(false);
+      setFieldErrors({});
+      setFieldWarnings({});
+      setDerivativeIssues(result.derivativeIssues ?? []);
+
       notifications.show({
         title: 'Restored',
         message: 'Word restored to selected version.',
         color: 'green',
         icon: <IconRestore size={16} />,
       });
-      setSelectedVersionId(null);
-      setFormDirty(false);
-      refetchWord();
-      refetchVersions();
-      queryClient.invalidateQueries({
-        queryKey: ['words-search', projectId],
-      });
-      queryClient.invalidateQueries({
-        queryKey: ['words-list', projectId],
-      });
+      if (result.droppedValues?.length > 0) {
+        notifications.show({
+          title: 'Some values could not be restored',
+          message: result.droppedValues.map(describeDroppedValue).join(' '),
+          color: 'sunset',
+          icon: <IconAlertTriangle size={16} />,
+          autoClose: false,
+        });
+      }
+      void refetchVersions();
+      void invalidateWordLists(queryClient, projectId!);
     },
-    onError: () => {
+    onError: (err) => {
+      const { errors } = responseIssues(err);
       notifications.show({
-        title: 'Error',
-        message: 'Failed to restore version.',
+        title: 'Could not restore this version',
+        message: Array.isArray(errors)
+          ? `It doesn't pass today's validation. ${errors.map((e) => `${e.ruleName}: ${e.message ?? 'Validation failed'}`).join(' ')}`
+          : getApiErrorMessage(err, 'Failed to restore version.'),
         color: 'red',
+        autoClose: false,
       });
     },
   });
 
+  // Whether what's being typed differs from what's stored. Typing a change and
+  // taking it back again leaves nothing to save.
+  const hasChanges = useMemo(() => {
+    if (isNew) return true;
+    if (!formDirty || !wordData) return false;
+    return attributes.some(
+      (attr) =>
+        !sameStoredValue(attributeValues[attr.identifier], wordData.attributeValues?.[attr.identifier]),
+    );
+  }, [isNew, formDirty, wordData, attributes, attributeValues]);
+
+  // The one test for saving, shared by the button and the shortcut. Until the word
+  // and its attributes are here the form is empty, and a save would blank the word.
+  const formReady = formInitialised && !!attributesData && (isNew || !!wordData);
+  const viewingHistory = !!selectedVersionId;
+  const canSave =
+    formReady &&
+    hasChanges &&
+    !viewingHistory &&
+    !saveConflict &&
+    !saveMutation.isPending &&
+    !restoreMutation.isPending;
+
   // Central save handler that also flags the "attempted submit" state so
   // per-field errors begin to render on failure.
   const handleSave = useCallback(() => {
+    if (!canSave) return;
     setHasAttemptedSubmit(true);
-    if (!saveMutation.isPending) {
-      saveMutation.mutate();
-    }
-  }, [saveMutation]);
+    saveMutation.mutate({ values: submittedValues, draftVersion: draftVersionRef.current });
+  }, [canSave, saveMutation, submittedValues]);
 
+  // Keyboard shortcut: Cmd+S / Ctrl+S saves the word. The physical key stands in
+  // for layouts whose S key doesn't type a Latin letter, such as Cyrillic ones.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+      if (!e.metaKey && !e.ctrlKey) return;
+      const typesLatinLetter = /^[a-z]$/i.test(e.key);
+      if (typesLatinLetter ? e.key.toLowerCase() === 's' : e.code === 'KeyS') {
         e.preventDefault();
-        handleSave();
+        if (!e.repeat) handleSave();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1391,14 +1708,34 @@ export default function WordEditorPage() {
     };
   }, [handleSave]);
 
+  // Someone else saved this word first. The draft is safe, and the choice is theirs.
+  const handleLoadLatest = async () => {
+    const { isError } = await refetchWord();
+    if (isError) return;
+    draftVersionRef.current += 1;
+    setSaveConflict(false);
+    setFormDirty(false);
+    setFieldErrors({});
+    setFieldWarnings({});
+  };
+
+  const handleOverwrite = async () => {
+    const { data, isError } = await refetchWord();
+    if (isError || !data) return;
+    baseRevisionRef.current = data.revision;
+    setSaveConflict(false);
+    setHasAttemptedSubmit(true);
+    saveMutation.mutate({ values: submittedValues, draftVersion: draftVersionRef.current });
+  };
+
   const handleDelete = () => {
     modals.openConfirmModal({
       title: 'Delete Word',
       centered: true,
       children: (
         <Text size="sm">
-          Are you sure you want to delete this word? It will be soft-deleted and
-          can be found in the version history.
+          Are you sure you want to delete this word? It will disappear from the
+          project, and the app has no way to bring it back.
         </Text>
       ),
       labels: { confirm: 'Delete', cancel: 'Cancel' },
@@ -1412,10 +1749,17 @@ export default function WordEditorPage() {
       title: 'Restore Version',
       centered: true,
       children: (
-        <Text size="sm">
-          Restore the word to this version? A new version will be created with
-          the restored state.
-        </Text>
+        <Stack gap="xs">
+          <Text size="sm">
+            Restore the word to this version? A new version will be created with
+            the restored state.
+          </Text>
+          {formDirty && (
+            <Text size="sm" c="red">
+              Your unsaved edits will be discarded.
+            </Text>
+          )}
+        </Stack>
       ),
       labels: { confirm: 'Restore', cancel: 'Cancel' },
       confirmProps: { color: 'blue' },
@@ -1443,9 +1787,15 @@ export default function WordEditorPage() {
     }
   };
 
-  const handleDerivativeUpdate = useCallback(() => {
-    refetchWord();
-  }, [refetchWord]);
+  // The server also recomputes dependent derivatives and records a version.
+  const handleDerivativeUpdate = useCallback(
+    async (issues: DerivativeIssue[]) => {
+      setDerivativeIssues(issues);
+      void invalidateWordLists(queryClient, projectId!);
+      await Promise.all([refetchWord(), refetchVersions()]);
+    },
+    [queryClient, projectId, refetchWord, refetchVersions],
+  );
 
   const isLoadingPage = attributesLoading || (!isNew && wordLoading);
 
@@ -1457,18 +1807,39 @@ export default function WordEditorPage() {
     );
   }
 
-  if (!isNew && wordError) {
+  if (!attributesData) {
+    return (
+      <Alert
+        color="red"
+        icon={<IconAlertCircle size={16} />}
+        title="Error loading attributes"
+      >
+        Failed to load this project&apos;s attributes.
+        <Group gap="xs" mt="sm">
+          <Button variant="light" size="xs" onClick={() => refetchAttributes()}>
+            Try Again
+          </Button>
+          <Button variant="light" size="xs" onClick={() => navigate(listPath)}>
+            Back to Words
+          </Button>
+        </Group>
+      </Alert>
+    );
+  }
+
+  if (!isNew && wordError && !wordData) {
     return (
       <Stack gap="sm">
         <LoadErrorAlert
           title="Error loading word"
           error={wordError}
           fallback="Failed to load the word. It may have been deleted."
+          onRetry={() => refetchWord()}
         />
         <Button
           variant="light"
           size="xs"
-          onClick={() => navigate(`/projects/${projectId}/words`)}
+          onClick={() => navigate(listPath)}
           style={{ alignSelf: 'flex-start' }}
         >
           Back to Words
@@ -1477,37 +1848,45 @@ export default function WordEditorPage() {
     );
   }
 
-  const viewingVersion = !!selectedVersionId && viewedVersion;
+  const viewingVersion = viewingHistory && viewedVersion;
   const displayValues = viewingVersion
-    ? viewedVersion.snapshot.attributeValues
+    ? snapshotValues(viewedVersion.snapshot, attributes)
     : attributeValues;
 
-  const currentDerivatives: DerivativeValue[] = wordData?.derivatives ?? [];
+  const derivativeTypeName = (id: string) =>
+    derivativeTypes.find((dt) => dt.id === id)?.name ??
+    (derivativeTypesFailed ? 'Name unavailable' : DELETED_TYPE_LABEL);
 
-  // When viewing a historic version, show the derivatives from that
-  // snapshot (they may include types that are no longer applicable to
-  // the current word). Otherwise show only currently applicable types.
-  const displayDerivatives: DerivativeValue[] = viewingVersion
-    ? (viewedVersion.snapshot.derivatives ?? []).map((d: any) => {
-        const dtInfo = derivativeTypes.find((dt) => dt.id === d.derivativeTypeId);
-        return {
-          derivativeTypeId: d.derivativeTypeId,
-          derivativeTypeName: dtInfo?.name ?? d.name ?? d.derivativeTypeId,
-          value: d.value,
-          isUserModified: d.userModified ?? d.isUserModified ?? false,
-          suggestedValue: null,
-        };
-      })
-    : currentDerivatives;
-
-  const applicableDerivativeIds = new Set(
-    displayDerivatives.map((d) => d.derivativeTypeId),
-  );
-  const applicableDerivativeTypes = viewingVersion
-    ? // When viewing history, show all types that had a derivative in that snapshot
-      derivativeTypes.filter((dt) => applicableDerivativeIds.has(dt.id))
-    : // When live, show only currently applicable types
-      derivativeTypes.filter((dt) => applicableDerivativeIds.has(dt.id));
+  // Live rows name their type. A version's rows are its own record of the time, so
+  // they don't depend on the type still existing or the word still qualifying for it.
+  const derivativeOrder = new Map(derivativeTypes.map((dt, index) => [dt.id, index]));
+  const derivativeRows = viewingVersion
+    ? [...(viewedVersion.snapshot.derivatives ?? [])]
+        .sort(
+          (a, b) =>
+            (derivativeOrder.get(a.derivativeTypeId) ?? Infinity) -
+            (derivativeOrder.get(b.derivativeTypeId) ?? Infinity),
+        )
+        .map((d) => ({
+          id: d.derivativeTypeId,
+          name: derivativeTypeName(d.derivativeTypeId),
+          notApplicable: d.applicable === false,
+          value: {
+            derivativeTypeId: d.derivativeTypeId,
+            value: d.value,
+            isUserModified: d.userModified ?? false,
+            suggestedValue: null,
+          } as DerivativeValue,
+        }))
+    : (wordData?.derivatives ?? []).map((d) => ({
+        id: d.derivativeTypeId,
+        name: d.name ?? derivativeTypeName(d.derivativeTypeId),
+        notApplicable: false,
+        value: d,
+      }));
+  const hiddenOverrides = viewingHistory ? [] : wordData?.inapplicableOverrides ?? [];
+  const visibleDerivativeIssues = viewingHistory ? [] : derivativeIssues;
+  const derivativeCount = derivativeRows.length + hiddenOverrides.length;
 
   return (
     <>
@@ -1517,7 +1896,7 @@ export default function WordEditorPage() {
             <ActionIcon
               variant="subtle"
               size="lg"
-              onClick={() => navigate(`/projects/${projectId}/words`)}
+              onClick={() => navigate(listPath)}
             >
               <IconArrowLeft size={20} />
             </ActionIcon>
@@ -1530,6 +1909,50 @@ export default function WordEditorPage() {
           </Group>
         </Group>
 
+        {/* Someone else saved first */}
+        {saveConflict && (
+          <Alert
+            color="red"
+            icon={<IconAlertTriangle size={16} />}
+            title="This word was changed by someone else"
+          >
+            <Text size="sm">
+              Your edits are still here, but they were not saved. Saving them now
+              would replace the other change.
+            </Text>
+            <Group mt="xs" gap="xs">
+              <Button size="xs" variant="light" onClick={handleLoadLatest}>
+                Discard My Edits and Load Latest
+              </Button>
+              <Button size="xs" variant="light" color="red" onClick={handleOverwrite}>
+                Save Mine Over Theirs
+              </Button>
+            </Group>
+          </Alert>
+        )}
+
+        {/* A version that hasn't arrived, or won't */}
+        {viewingHistory && !viewedVersion && (
+          <Alert
+            color={viewedVersionFailed ? 'red' : 'orange'}
+            icon={viewedVersionFailed ? <IconAlertCircle size={16} /> : <IconClock size={16} />}
+            title={viewedVersionFailed ? 'Could not load this version' : 'Loading version...'}
+          >
+            <Text size="sm">The fields below show the current word, not that version.</Text>
+            <Group mt="xs" gap="xs">
+              {viewedVersionFailed && (
+                <Button size="xs" variant="light" onClick={() => refetchViewedVersion()}>
+                  Try Again
+                </Button>
+              )}
+              <Button size="xs" variant="subtle" onClick={() => setSelectedVersionId(null)}>
+                Back to Current
+              </Button>
+            </Group>
+          </Alert>
+        )}
+
+        {/* Version viewing banner */}
         {viewingVersion && (
           <Alert
             color="orange"
@@ -1539,8 +1962,8 @@ export default function WordEditorPage() {
             onClose={() => setSelectedVersionId(null)}
           >
             <Text size="sm">
-              {changeTypeLabel(viewedVersion.changeType)} by {viewedVersion.userName} on{' '}
-              {formatTimestamp(viewedVersion.createdAt)}
+              {changeTypeLabel(viewedVersion.changeType)} by {viewedVersion.userName ?? 'Unknown user'} on{' '}
+              {formatDateTime(viewedVersion.createdAt)}
             </Text>
             <Group mt="xs" gap="xs">
               <Button
@@ -1584,9 +2007,9 @@ export default function WordEditorPage() {
                         value={displayValues[attr.identifier]}
                         onChange={handleFieldChange}
                         onBlur={handleFieldBlur}
-                        error={visibleFieldErrors[attr.identifier]}
-                        warning={visibleFieldWarnings[attr.identifier]}
-                        disabled={!!viewingVersion}
+                        error={viewingHistory ? undefined : visibleFieldErrors[attr.identifier]}
+                        warning={viewingHistory ? undefined : visibleFieldWarnings[attr.identifier]}
+                        disabled={viewingHistory || restoreMutation.isPending}
                       />
                     ))
                   )}
@@ -1601,6 +2024,10 @@ export default function WordEditorPage() {
                 <Paper p="md" withBorder radius="sm">
                   <ValidationPanel
                     liveValidation={liveValidation}
+                    failed={validationFailed}
+                    checking={!validationFailed && validatedValues !== submittedValues}
+                    notApplicable={viewingHistory}
+                    onRetry={() => setValidationRetries((n) => n + 1)}
                     onNavigateRule={(ruleId) =>
                       navigate(`/projects/${projectId}/rules/${ruleId}/editor`)
                     }
@@ -1609,7 +2036,7 @@ export default function WordEditorPage() {
 
                 {!isNew && (
                   <Paper p="md" withBorder radius="sm">
-                    {applicableDerivativeTypes.length === 0 ? (
+                    {derivativeCount === 0 && visibleDerivativeIssues.length === 0 ? (
                       <Stack gap="xs">
                         <Text size="sm" fw={600} tt="uppercase" c="dimmed">
                           Derivatives
@@ -1632,7 +2059,7 @@ export default function WordEditorPage() {
                               Derivatives
                             </Text>
                             <Badge size="xs" variant="light" color="gray">
-                              {applicableDerivativeTypes.length}
+                              {derivativeCount}
                             </Badge>
                           </Group>
                           <ActionIcon variant="subtle" size="sm">
@@ -1643,23 +2070,61 @@ export default function WordEditorPage() {
                             )}
                           </ActionIcon>
                         </Group>
+                        {visibleDerivativeIssues.length > 0 && (
+                          <Alert
+                            color="sunset"
+                            icon={<IconAlertTriangle size={16} />}
+                            title="Some derivatives were left as they were"
+                            p="xs"
+                          >
+                            <Stack gap={4}>
+                              {visibleDerivativeIssues.map((issue) => (
+                                <Text key={`${issue.derivativeTypeId}:${issue.stage}`} size="xs">
+                                  {derivativeTypes.find((dt) => dt.id === issue.derivativeTypeId)?.name ?? issue.identifier}: {issue.error}
+                                </Text>
+                              ))}
+                            </Stack>
+                          </Alert>
+                        )}
                         <Collapse in={derivativesExpanded}>
                           <Stack gap="sm">
-                            {applicableDerivativeTypes.map((dt) => {
-                              const dv = displayDerivatives.find(
-                                (d) => d.derivativeTypeId === dt.id,
-                              );
-                              return (
-                                <DerivativeRow
-                                  key={dt.id}
-                                  derivativeType={dt}
-                                  derivativeValue={dv}
-                                  projectId={projectId!}
-                                  wordId={wordId!}
-                                  onUpdate={handleDerivativeUpdate}
-                                />
-                              );
-                            })}
+                            {derivativeRows.map((row) => (
+                              <DerivativeRow
+                                key={row.id}
+                                derivativeTypeId={row.id}
+                                name={row.name}
+                                derivativeValue={row.value}
+                                projectId={projectId!}
+                                wordId={wordId!}
+                                onUpdate={handleDerivativeUpdate}
+                                readOnly={viewingHistory}
+                                notApplicable={row.notApplicable}
+                              />
+                            ))}
+                            {hiddenOverrides.length > 0 && (
+                              <>
+                                <Text size="xs" c="dimmed">
+                                  Saved by hand, but hidden because this word doesn&apos;t
+                                  qualify for these types right now. They come back when it does.
+                                </Text>
+                                {hiddenOverrides.map((override) => (
+                                  <DerivativeRow
+                                    key={override.derivativeTypeId}
+                                    derivativeTypeId={override.derivativeTypeId}
+                                    name={override.name}
+                                    derivativeValue={{
+                                      derivativeTypeId: override.derivativeTypeId,
+                                      value: override.value,
+                                      isUserModified: true,
+                                    }}
+                                    projectId={projectId!}
+                                    wordId={wordId!}
+                                    onUpdate={handleDerivativeUpdate}
+                                    notApplicable
+                                  />
+                                ))}
+                              </>
+                            )}
                           </Stack>
                         </Collapse>
                       </Stack>
@@ -1685,7 +2150,7 @@ export default function WordEditorPage() {
               <Group gap="xs">
                 <IconHistory size={16} color="var(--mantine-color-dimmed)" />
                 <Text size="sm" fw={600} c="dimmed">
-                  Version History{versions.length > 0 ? ` (${versions.length})` : ''}
+                  Version History{versions.length > 0 ? ` (${versions.length}${hasMoreVersions ? '+' : ''})` : ''}
                 </Text>
                 {historyOpen ? (
                   <IconChevronDown size={14} color="var(--mantine-color-dimmed)" />
@@ -1703,6 +2168,12 @@ export default function WordEditorPage() {
                   onSelectVersion={setSelectedVersionId}
                   onRestore={handleRestore}
                   restoring={restoreMutation.isPending}
+                  restoreDisabled={saveMutation.isPending}
+                  failed={versionsFailed}
+                  onRetry={() => refetchVersions()}
+                  hasMore={!!hasMoreVersions}
+                  loadingMore={loadingMoreVersions}
+                  onLoadMore={() => fetchMoreVersions()}
                   diffLeftId={diffLeftId}
                   diffRightId={diffRightId}
                   onDiffToggle={handleDiffToggle}
@@ -1732,6 +2203,11 @@ export default function WordEditorPage() {
           }}
         >
           <Group justify="flex-end" gap="xs">
+            {!isNew && hasChanges && (
+              <Text size="xs" c="dimmed">
+                Unsaved changes
+              </Text>
+            )}
             {!isNew && (
               <Button
                 variant="light"
@@ -1747,7 +2223,7 @@ export default function WordEditorPage() {
               leftSection={<IconDeviceFloppy size={16} />}
               onClick={handleSave}
               loading={saveMutation.isPending}
-              disabled={!!viewingVersion}
+              disabled={!canSave}
             >
               {isNew ? 'Create' : 'Save'}
             </Button>
@@ -1764,6 +2240,12 @@ interface VersionHistoryPanelProps {
   onSelectVersion: (id: string | null) => void;
   onRestore: (id: string) => void;
   restoring: boolean;
+  restoreDisabled: boolean;
+  failed: boolean;
+  onRetry: () => void;
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
   diffLeftId: string | null;
   diffRightId: string | null;
   onDiffToggle: (id: string) => void;
@@ -1779,6 +2261,12 @@ function VersionHistoryPanel({
   onSelectVersion,
   onRestore,
   restoring,
+  restoreDisabled,
+  failed,
+  onRetry,
+  hasMore,
+  loadingMore,
+  onLoadMore,
   diffLeftId,
   diffRightId,
   onDiffToggle,
@@ -1787,11 +2275,24 @@ function VersionHistoryPanel({
   attributes,
   derivativeTypes,
 }: VersionHistoryPanelProps) {
+  const failure = failed && (
+    <Group gap="xs" justify="center" py="sm">
+      <Text size="sm" c="red">
+        Could not load the version history.
+      </Text>
+      <Button variant="light" size="compact-xs" onClick={onRetry}>
+        Try Again
+      </Button>
+    </Group>
+  );
+
   if (versions.length === 0) {
     return (
-      <Text size="sm" c="dimmed" ta="center" py="sm">
-        No version history available yet.
-      </Text>
+      failure || (
+        <Text size="sm" c="dimmed" ta="center" py="sm">
+          No version history available yet.
+        </Text>
+      )
     );
   }
 
@@ -1833,15 +2334,15 @@ function VersionHistoryPanel({
               }}
               style={{
                 borderColor: isDiffSelected
-                  ? '#E89768'
+                  ? 'var(--mantine-color-sunset-4)'
                   : isSelected
-                    ? '#8880F0'
+                    ? 'var(--mantine-color-atlantis-4)'
                     : undefined,
               }}
             >
               <Group justify="space-between" mb={4}>
                 <Group gap={6}>
-                  <Text size="xs" fw={700} c="white">
+                  <Text size="xs" fw={700} c="dark.0">
                     v{version.versionNumber}
                   </Text>
                   <Badge
@@ -1859,7 +2360,7 @@ function VersionHistoryPanel({
                 </Group>
               </Group>
               <Text size="xs" c="dimmed">
-                {version.userName} · {formatTimestamp(version.createdAt)}
+                {version.userName ?? 'Unknown user'} · {formatDateTime(version.createdAt)}
               </Text>
               <Group gap={6} mt={6}>
                 <Button
@@ -1877,6 +2378,7 @@ function VersionHistoryPanel({
                   leftSection={<IconRestore size={10} />}
                   onClick={() => onRestore(version.id)}
                   loading={restoring}
+                  disabled={restoreDisabled}
                 >
                   Restore
                 </Button>
@@ -1885,6 +2387,14 @@ function VersionHistoryPanel({
           );
         })}
       </div>
+      {failure}
+      {hasMore && (
+        <Group justify="center">
+          <Button variant="light" size="xs" onClick={onLoadMore} loading={loadingMore}>
+            Load Older Versions
+          </Button>
+        </Group>
+      )}
 
       <VersionDiff
         leftVersion={diffLeft ?? null}

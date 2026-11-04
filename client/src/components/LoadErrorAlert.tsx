@@ -7,6 +7,7 @@ interface LoadErrorAlertProps {
   error: unknown;
   fallback?: string;
   onRetry?: () => void;
+  retrying?: boolean;
 }
 
 export default function LoadErrorAlert({
@@ -14,13 +15,14 @@ export default function LoadErrorAlert({
   error,
   fallback = 'Failed to load.',
   onRetry,
+  retrying,
 }: LoadErrorAlertProps) {
   return (
     <Alert icon={<IconAlertCircle size={16} />} color="red" variant="light" title={title}>
       <Group justify="space-between" wrap="nowrap" gap="sm">
         <Text size="sm">{getApiErrorMessage(error, fallback)}</Text>
         {onRetry && (
-          <Button size="xs" variant="light" onClick={onRetry}>
+          <Button size="xs" variant="light" onClick={onRetry} loading={retrying}>
             Retry
           </Button>
         )}

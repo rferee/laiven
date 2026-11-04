@@ -1,25 +1,8 @@
 import apiClient from '@/api/client';
 import type { RegenerationStatus } from '@/api/words';
+import type { NodeGraph, TraceStep } from '@/node-editor/types';
 
-export interface RuleNode {
-  id: string;
-  type: string;
-  position: { x: number; y: number };
-  data: Record<string, unknown>;
-}
-
-export interface RuleEdge {
-  id: string;
-  source: string;
-  target: string;
-  sourceHandle?: string;
-  targetHandle?: string;
-}
-
-export interface RuleGraph {
-  nodes: RuleNode[];
-  edges: RuleEdge[];
-}
+export type RuleGraph = NodeGraph;
 
 export interface RuleUsageWordLink {
   linkId: string;
@@ -75,19 +58,15 @@ export interface UpdateRuleData {
   description?: string | null;
   enabled?: boolean;
   graph?: RuleGraph;
+  /** The `updatedAt` this edit started from: if the rule has changed since, the save is a 409 GRAPH_CHANGED. */
+  expectedUpdatedAt?: string;
 }
 
 export interface RuleTestInput {
   attributeValues: Record<string, unknown>;
   derivativeValues?: Record<string, string | null>;
-}
-
-export interface RuleTestTrace {
-  nodeId: string;
-  nodeType: string;
-  input: unknown;
-  output: unknown;
-  passed: boolean;
+  /** Runs this graph, such as unsaved editor content, instead of the stored one. */
+  graph?: RuleGraph;
 }
 
 export interface RuleTestResult {
@@ -97,19 +76,8 @@ export interface RuleTestResult {
   error?: string;
   errorCode?: string;
   message?: string;
-  trace: RuleTestTrace[];
+  trace: TraceStep[];
   touchedAttributes?: string[];
-}
-
-export interface RuleVersion {
-  id: string;
-  entityId: string;
-  versionNumber: number;
-  changeType: 'created' | 'updated' | 'deleted';
-  snapshot: Rule;
-  userId: string;
-  userName: string;
-  createdAt: string;
 }
 
 export async function getRules(projectId: string) {
@@ -143,7 +111,45 @@ export async function updateRule(projectId: string, id: string, payload: UpdateR
 }
 
 export async function deleteRule(projectId: string, id: string) {
-  await apiClient.delete(`/projects/${projectId}/rules/${id}`);
+  const { data } = await apiClient.delete<{ success: true; regeneration?: RegenerationStatus }>(
+    `/projects/${projectId}/rules/${id}`,
+  );
+  return data;
+}
+
+/**
+ * Creates a rule and links it, which are two requests. Such a rule has no graph yet,
+ * so it starts disabled: it can't block word saves or decide derivatives until someone
+ * finishes it and enables it.
+ *
+ * A failed link removes the new rule again, so a retry starts clean and no orphan stays
+ * in the library. If that removal fails too, the rule is left in `leftover` so the next
+ * attempt links it instead of creating another. The original error is what is thrown.
+ */
+export async function createAndLinkRule(
+  projectId: string,
+  payload: CreateRuleData,
+  link: (ruleId: string) => Promise<unknown>,
+  leftover: { current: Rule | null } = { current: null },
+): Promise<Rule> {
+  if (leftover.current && leftover.current.name !== payload.name) {
+    await deleteRule(projectId, leftover.current.id).catch(() => undefined);
+    leftover.current = null;
+  }
+  const rule = leftover.current ?? (await createRule(projectId, { ...payload, enabled: false }));
+  try {
+    await link(rule.id);
+    leftover.current = null;
+    return rule;
+  } catch (err) {
+    try {
+      await deleteRule(projectId, rule.id);
+      leftover.current = null;
+    } catch {
+      leftover.current = rule;
+    }
+    throw err;
+  }
 }
 
 export async function testRule(projectId: string, id: string, input: RuleTestInput) {
@@ -154,9 +160,3 @@ export async function testRule(projectId: string, id: string, input: RuleTestInp
   return data;
 }
 
-export async function getRuleVersions(projectId: string, id: string) {
-  const { data } = await apiClient.get<{ items: RuleVersion[] }>(
-    `/projects/${projectId}/rules/${id}/versions`,
-  );
-  return data;
-}

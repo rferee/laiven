@@ -1,7 +1,14 @@
-import { memo } from 'react';
-import { Handle, Position, type NodeProps } from '@xyflow/react';
+import { memo, useCallback } from 'react';
+import { Handle, Position, useStore, type NodeProps, type ReactFlowState } from '@xyflow/react';
 import { Paper, Text, Stack, Badge, Group, Tooltip } from '@mantine/core';
 import { useNodeTypes } from './useNodeTypes';
+import {
+  categoryColor as colorOfCategory,
+  formatTraceValue,
+  SKIP_REASONS,
+  TRACE_COLORS,
+  traceOutputEntries,
+} from './graphUtils';
 import type { TraceStep } from './types';
 
 const portTypeColors: Record<string, string> = {
@@ -12,50 +19,76 @@ const portTypeColors: Record<string, string> = {
   array: '#8880F0',    // atlantis
 };
 
-const categoryColors: Record<string, string> = {
-  Input: '#8880F0',         // atlantis blue
-  Condition: '#E89768',     // sunset orange
-  Transform: '#97d47d',     // elven green
-  'Flow Control': '#8880F0', // atlantis blue
-  Logic: '#e56767',         // dragonblood red
-};
-
 interface CustomNodeData {
   [key: string]: unknown;
   _traceStep?: TraceStep;
 }
 
-function CustomNode({ data, type, selected }: NodeProps & { type: string }) {
+/**
+ * A saved node whose type the server no longer has. Its edges get handles here so they
+ * are drawn and can be deleted, rather than being invisible but still saved.
+ */
+function UnknownNode({ id, type, selected }: { id: string; type: string; selected?: boolean }) {
+  const handles = useStore(
+    useCallback(
+      (state: ReactFlowState) =>
+        JSON.stringify([
+          ...new Set(
+            state.edges.flatMap((edge) => [
+              ...(edge.target === id ? [`target:${edge.targetHandle ?? ''}`] : []),
+              ...(edge.source === id ? [`source:${edge.sourceHandle ?? ''}`] : []),
+            ]),
+          ),
+        ]),
+      [id],
+    ),
+  );
+
+  return (
+    <Paper
+      p="xs"
+      shadow="sm"
+      style={{ border: `2px solid ${selected ? '#E89768' : TRACE_COLORS.error.border}`, borderRadius: 0 }}
+    >
+      <Text size="xs" c="red" fw={600}>
+        Unknown node: {type}
+      </Text>
+      <Text size="xs" c="dimmed">
+        The server has no such node. Delete it to save this graph.
+      </Text>
+      {(JSON.parse(handles) as string[]).map((handle) => {
+        const [side, ...rest] = handle.split(':');
+        const isTarget = side === 'target';
+        return (
+          <Handle
+            key={handle}
+            type={isTarget ? 'target' : 'source'}
+            position={isTarget ? Position.Left : Position.Right}
+            id={rest.join(':') || undefined}
+          />
+        );
+      })}
+    </Paper>
+  );
+}
+
+function CustomNode({ id, data, type, selected }: NodeProps & { type: string }) {
   const { getNodeTypeInfo } = useNodeTypes();
   const nodeInfo = getNodeTypeInfo(type);
   const traceStep = (data as CustomNodeData)?._traceStep as TraceStep | undefined;
 
   if (!nodeInfo) {
-    return (
-      <Paper p="xs" shadow="sm" withBorder>
-        <Text size="xs" c="red">
-          Unknown: {type}
-        </Text>
-      </Paper>
-    );
+    return <UnknownNode id={id} type={type} selected={selected} />;
   }
 
-  const categoryColor = categoryColors[nodeInfo.category] || '#868e96';
+  const categoryColor = colorOfCategory(nodeInfo.category);
 
   let borderColor = selected ? '#E89768' : 'var(--mantine-color-default-border)';
   let bgColor = 'var(--mantine-color-body)';
 
   if (traceStep) {
-    if (traceStep.status === 'success') {
-      borderColor = '#40c057';
-      bgColor = 'rgba(64, 192, 87, 0.08)';
-    } else if (traceStep.status === 'error') {
-      borderColor = '#fa5252';
-      bgColor = 'rgba(250, 82, 82, 0.08)';
-    } else if (traceStep.status === 'skipped') {
-      borderColor = '#868e96';
-      bgColor = 'rgba(134, 142, 150, 0.05)';
-    }
+    borderColor = TRACE_COLORS[traceStep.status].border;
+    bgColor = TRACE_COLORS[traceStep.status].background;
   }
 
   const traceInputEntries =
@@ -152,13 +185,25 @@ function CustomNode({ data, type, selected }: NodeProps & { type: string }) {
               </table>
             </Stack>
           )}
-          <Text size="xs" c="dimmed" truncate>
-            <Text component="span" size="xs" fw={600} c="dimmed">
-              Output:{' '}
+          {traceOutputEntries(traceStep, nodeInfo).map(({ label, value }) => (
+            <Text key={label ?? 'output'} size="xs" c="dimmed" truncate>
+              <Text component="span" size="xs" fw={600} c="dimmed">
+                {label ?? 'Output'}:{' '}
+              </Text>
+              {formatTraceValue(value)}
             </Text>
-            {formatTraceValue(traceStep.outputs?.output ?? traceStep.outputs)}
-          </Text>
+          ))}
         </div>
+      )}
+      {traceStep && traceStep.status === 'error' && traceStep.error && (
+        <Text size="xs" c="red" px={10} py={4}>
+          {traceStep.error}
+        </Text>
+      )}
+      {traceStep && traceStep.status === 'skipped' && traceStep.skipReason && (
+        <Text size="xs" c="dimmed" px={10} py={4}>
+          Skipped: {SKIP_REASONS[traceStep.skipReason]}
+        </Text>
       )}
 
       {/* Ports */}
@@ -239,13 +284,6 @@ function CustomNode({ data, type, selected }: NodeProps & { type: string }) {
       </div>
     </Paper>
   );
-}
-
-function formatTraceValue(value: unknown): string {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
 }
 
 export default memo(CustomNode);

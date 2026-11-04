@@ -86,4 +86,44 @@ describe('useAuth', () => {
 
     expect(typeof result.current.refetch).toBe('function');
   });
+
+  it('treats a 401 as signed out, not as an error', async () => {
+    const apiClient = (await import('@/api/client')).default;
+    vi.mocked(apiClient.get).mockRejectedValueOnce({ isAxiosError: true, response: { status: 401, data: {} } });
+    const { useAuth } = await import('@/hooks/useAuth');
+    const { result } = renderHook(() => useAuth(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isAuthenticated).toBe(false);
+    expect(result.current.isError).toBe(false);
+  });
+
+  it('reports other failures as an error, not as signed out', async () => {
+    const apiClient = (await import('@/api/client')).default;
+    vi.mocked(apiClient.get).mockRejectedValue({ isAxiosError: true, response: { status: 403, data: {} } });
+    const { useAuth } = await import('@/hooks/useAuth');
+    const { result } = renderHook(() => useAuth(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.isAuthenticated).toBe(false);
+    vi.mocked(apiClient.get).mockReset();
+  });
+
+  it('drops the known user when a later refresh gets a 401, but keeps it through an outage', async () => {
+    const apiClient = (await import('@/api/client')).default;
+    const user = { id: '1', email: 'admin@laiven.local', displayName: 'Admin', role: 'instance_admin' };
+    vi.mocked(apiClient.get).mockResolvedValueOnce({ data: user });
+    const { useAuth } = await import('@/hooks/useAuth');
+    const { result } = renderHook(() => useAuth(), { wrapper: createWrapper() });
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(true));
+
+    vi.mocked(apiClient.get).mockRejectedValueOnce({ isAxiosError: true, response: { status: 403, data: {} } });
+    await result.current.refetch();
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(true));
+
+    vi.mocked(apiClient.get).mockRejectedValueOnce({ isAxiosError: true, response: { status: 401, data: {} } });
+    await result.current.refetch();
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(false));
+    expect(result.current.user).toBe(null);
+  });
 });

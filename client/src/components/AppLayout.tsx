@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { Outlet, useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   AppShell,
+  Group,
   Text,
+  Title,
   NavLink,
   Divider,
   Breadcrumbs,
@@ -13,6 +15,8 @@ import {
   Box,
   Collapse,
   Burger,
+  Button,
+  Stack,
 } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import {
@@ -29,6 +33,8 @@ import {
 } from '@tabler/icons-react';
 import { getProject } from '@/api/projects';
 import TopBar from '@/components/TopBar';
+import ErrorBoundary from '@/components/ErrorBoundary';
+import { getApiErrorMessage, getApiErrorStatus } from '@/utils/errors';
 
 interface NavItem {
   label: string;
@@ -55,14 +61,25 @@ export default function AppLayout() {
   const location = useLocation();
   const [configOpen, setConfigOpen] = useState(true);
   const [rulesOpen, setRulesOpen] = useState(true);
-  const [mobileOpened, { toggle: toggleMobile }] = useDisclosure();
+  const [mobileOpened, { toggle: toggleMobile, close: closeMobile }] = useDisclosure();
   const [desktopOpened, { toggle: toggleDesktop }] = useDisclosure(true);
 
-  const { data: project, isLoading: projectLoading } = useQuery({
+  const {
+    data: project,
+    isLoading: projectLoading,
+    error: projectError,
+    refetch: refetchProject,
+    isFetching: projectFetching,
+  } = useQuery({
     queryKey: ['project', projectId],
     queryFn: () => getProject(projectId!),
     enabled: !!projectId,
   });
+
+  // On phones the navbar covers the page, so choosing a page has to close it.
+  useEffect(() => {
+    closeMobile();
+  }, [location.pathname, closeMobile]);
 
   const basePath = `/projects/${projectId}`;
 
@@ -130,9 +147,35 @@ export default function AppLayout() {
   }
 
   if (!project) {
+    const status = getApiErrorStatus(projectError);
+    // A malformed id in the URL (400) is a project that doesn't exist.
+    const isPermanent = status === 400 || status === 403 || status === 404;
     return (
-      <Center h="100vh">
-        <Text c="dimmed">Project not found.</Text>
+      <Center h="100vh" p="lg">
+        <Stack align="center" gap="sm" maw={420}>
+          <Title order={3} ta="center">
+            {status === 403
+              ? 'You do not have access to this project'
+              : isPermanent
+                ? 'Project not found'
+                : 'Could not load this project'}
+          </Title>
+          {!isPermanent && (
+            <Text c="dimmed" size="sm" ta="center">
+              {getApiErrorMessage(projectError, 'The server did not respond. Your project has not been affected.')}
+            </Text>
+          )}
+          <Group>
+            {!isPermanent && (
+              <Button onClick={() => refetchProject()} loading={projectFetching}>
+                Try again
+              </Button>
+            )}
+            <Button variant="default" onClick={() => navigate('/')}>
+              Back to projects
+            </Button>
+          </Group>
+        </Stack>
       </Center>
     );
   }
@@ -310,7 +353,12 @@ export default function AppLayout() {
 
       {/* Content */}
       <AppShell.Main>
-        <Outlet />
+        {/* Inside the shell, so a page that fails or is still loading keeps the sidebar. */}
+        <ErrorBoundary resetKey={location.pathname}>
+          <Suspense fallback={<Center h="50vh"><Loader /></Center>}>
+            <Outlet />
+          </Suspense>
+        </ErrorBoundary>
       </AppShell.Main>
     </AppShell>
   );

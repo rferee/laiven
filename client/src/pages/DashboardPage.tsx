@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQueries, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Container,
   Text,
@@ -27,12 +27,15 @@ import {
   IconLayoutDashboard,
 } from '@tabler/icons-react';
 import { getProjects, createProject, type CreateProjectData } from '@/api/projects';
-import { searchWords } from '@/api/words';
+import LoadErrorAlert from '@/components/LoadErrorAlert';
 import { useAuth } from '@/hooks/useAuth';
+import { getApiErrorMessage, getApiErrorStatus } from '@/utils/errors';
 import { formatRelative } from '@/utils/format';
 import PageHeader from '@/components/PageHeader';
 import TopBar from '@/components/TopBar';
 import EmptyStateCard from '@/components/EmptyStateCard';
+import { projectRoleColor, projectRoleLabel } from '@/utils/roles';
+import { requiredText } from '@/utils/validation';
 
 export default function DashboardPage() {
   const navigate = useNavigate();
@@ -40,22 +43,9 @@ export default function DashboardPage() {
   const { user } = useAuth();
   const [createModalOpen, setCreateModalOpen] = useState(false);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['projects'],
     queryFn: getProjects,
-  });
-
-  const projectsList = data?.items ?? [];
-
-  // Fetch a cheap word count per project in parallel. The search endpoint
-  // returns `{ items, nextCursor, total }`, so limit=1 is enough to read total.
-  const wordCountQueries = useQueries({
-    queries: projectsList.map((p) => ({
-      queryKey: ['projects', p.id, 'word-count'],
-      queryFn: () => searchWords(p.id, { limit: 1 }),
-      enabled: !!p.id,
-      staleTime: 30_000,
-    })),
   });
 
   const createMutation = useMutation({
@@ -71,10 +61,12 @@ export default function DashboardPage() {
       });
       navigate(`/projects/${project.id}`);
     },
-    onError: () => {
+    onError: (err) => {
+      // A 401 has already opened the sign-in dialog.
+      if (getApiErrorStatus(err) === 401) return;
       notifications.show({
         title: 'Error',
-        message: 'Failed to create project. Please try again.',
+        message: getApiErrorMessage(err, 'Failed to create project. Please try again.'),
         color: 'red',
       });
     },
@@ -86,11 +78,11 @@ export default function DashboardPage() {
       description: '',
     },
     validate: {
-      name: (v) => (v.trim().length < 1 ? 'Name is required' : null),
+      name: requiredText('Name'),
     },
   });
 
-  const projects = projectsList;
+  const projects = data?.items ?? [];
   const isAdmin = user?.role === 'instance_admin';
 
   return (
@@ -123,6 +115,13 @@ export default function DashboardPage() {
                 <Skeleton key={i} height={180} radius="md" />
               ))}
             </SimpleGrid>
+          ) : error && !data ? (
+            <LoadErrorAlert
+              error={error}
+              fallback="Failed to load projects."
+              onRetry={() => refetch()}
+              retrying={isFetching}
+            />
           ) : projects.length === 0 ? (
             <EmptyStateCard
               icon={<IconLanguage size={48} stroke={1} color="var(--mantine-color-dimmed)" />}
@@ -144,9 +143,8 @@ export default function DashboardPage() {
             />
           ) : (
             <SimpleGrid cols={{ base: 1, sm: 2, lg: 3 }} spacing="lg">
-              {projects.map((project, index) => {
-                const wordCountQuery = wordCountQueries[index];
-                const wordCount = wordCountQuery?.data?.total;
+              {projects.map((project) => {
+                const { wordCount } = project;
                 return (
                   <Card
                     key={project.id}
@@ -155,7 +153,7 @@ export default function DashboardPage() {
                     padding="md"
                     style={{ cursor: 'pointer', transition: 'background-color 120ms ease' }}
                     onMouseEnter={(e) => {
-                      e.currentTarget.style.backgroundColor = '#191c20';
+                      e.currentTarget.style.backgroundColor = 'var(--mantine-color-dark-5)';
                     }}
                     onMouseLeave={(e) => {
                       e.currentTarget.style.backgroundColor = '';
@@ -168,22 +166,8 @@ export default function DashboardPage() {
                           {project.name}
                         </Text>
                         {project.role && (
-                          <Badge
-                            variant="light"
-                            color={
-                              project.role === 'project_admin'
-                                ? 'atlantis'
-                                : project.role === 'editor'
-                                  ? 'atlantis'
-                                  : 'gray'
-                            }
-                            size="sm"
-                          >
-                            {project.role === 'project_admin'
-                              ? 'Admin'
-                              : project.role === 'editor'
-                                ? 'Editor'
-                                : 'Viewer'}
+                          <Badge variant="light" color={projectRoleColor(project.role)} size="sm">
+                            {projectRoleLabel(project.role)}
                           </Badge>
                         )}
                       </Group>
@@ -197,7 +181,7 @@ export default function DashboardPage() {
                       <Group justify="space-between" align="center" wrap="nowrap">
                         <Group gap="xs" wrap="nowrap">
                           <Text size="xs" c="dimmed">
-                            Updated {formatRelative(project.updatedAt)}
+                            Updated {formatRelative(project.lastActivityAt ?? project.updatedAt)}
                           </Text>
                           {typeof wordCount === 'number' && (
                             <>
@@ -235,7 +219,12 @@ export default function DashboardPage() {
         closeOnClickOutside={false}
       >
         <form
-          onSubmit={createForm.onSubmit((values) => createMutation.mutate(values))}
+          onSubmit={createForm.onSubmit((values) =>
+            createMutation.mutate({
+              name: values.name.trim(),
+              description: values.description?.trim() || undefined,
+            }),
+          )}
           noValidate
         >
           <Stack gap="md">

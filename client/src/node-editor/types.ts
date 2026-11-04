@@ -25,6 +25,8 @@ export interface TraceStep {
   outputs: Record<string, unknown>;
   status: 'success' | 'error' | 'skipped';
   error?: string;
+  /** Why a step was skipped: a branch not taken, an upstream failure, or a return node with no edges. */
+  skipReason?: 'inactive_branch' | 'upstream_error' | 'unwired_terminal';
 }
 
 export type EditorMode = 'rule' | 'builder';
@@ -42,6 +44,8 @@ export interface NodeTypeInfo {
   inputs: PortInfo[];
   outputs: PortInfo[];
   configFields?: ConfigField[];
+  /** Marks a return node and the kind of graph it ends. */
+  terminal?: EditorMode;
 }
 
 export interface PortInfo {
@@ -56,4 +60,8 @@ export interface ConfigField {
   type: 'text' | 'number' | 'boolean' | 'select' | 'map' | 'attribute' | 'variable' | 'regex' | 'literal';
   options?: string[];
   description?: string;
+  /** Value a new node starts with. Stored graphs are never filled in with it. */
+  default?: string | number | boolean;
+  /** What a field that was never set means to the engine. */
+  unsetLabel?: string;
 }

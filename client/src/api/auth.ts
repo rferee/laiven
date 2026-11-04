@@ -5,6 +5,7 @@ export interface User {
   email: string;
   displayName: string;
   role: 'instance_admin' | 'user';
+  createdAt: string;
 }
 
 export interface SetupStatus {
@@ -60,6 +61,10 @@ export async function logout(): Promise<void> {
 
 export async function getMe(): Promise<User> {
   const { data } = await apiClient.get('/auth/me');
+  // A misconfigured proxy can answer 200 with an HTML page. That isn't a user.
+  if (typeof data !== 'object' || data === null || typeof data.id !== 'string') {
+    throw new Error('Unexpected response from /auth/me');
+  }
   return data;
 }
 

@@ -5,6 +5,7 @@ import { IconAlertCircle } from '@tabler/icons-react';
 import { createApiKey, type ApiKeyCreateResponse } from '@/api/auth';
 import { getProjects } from '@/api/projects';
 import { getApiErrorMessage } from '@/utils/errors';
+import { isRoleAbove, projectRoleLabel } from '@/utils/roles';
 
 interface CreateApiKeyModalProps {
   opened: boolean;
@@ -54,7 +55,13 @@ export default function CreateApiKeyModal({ opened, onClose, onCreated }: Create
       form.reset();
       onClose();
     },
+    // Shown in the dialog.
+    onError: () => {},
   });
+
+  // The server caps a scoped key at its owner's role. Instance admins have no role in
+  // the project list and aren't capped.
+  const ownRole = projects.find((p) => p.id === form.values.projectId)?.role;
 
   function handleSubmit(values: FormValues) {
     mutation.mutate({
@@ -85,6 +92,7 @@ export default function CreateApiKeyModal({ opened, onClose, onCreated }: Create
           <Select
             label="Project (optional)"
             placeholder="Leave blank for full access"
+            description="Without a project, the key has the same access as your account."
             clearable
             data={projects.map((p) => ({ value: p.id, label: p.name }))}
             {...form.getInputProps('projectId')}
@@ -99,8 +107,16 @@ export default function CreateApiKeyModal({ opened, onClose, onCreated }: Create
             placeholder={form.values.projectId ? 'Choose a role' : 'Pick a project first'}
             disabled={!form.values.projectId}
             data={ROLE_OPTIONS}
+            description="The most this key may do. It can never do more than your own role in the project."
             {...form.getInputProps('role')}
           />
+
+          {ownRole && isRoleAbove(form.values.role, ownRole) && (
+            <Alert color="sunset" variant="light">
+              You are {projectRoleLabel(ownRole)} in this project, so this key can only act as {projectRoleLabel(ownRole)}{' '}
+              unless your role changes.
+            </Alert>
+          )}
 
           <Group justify="flex-end">
             <Button variant="subtle" onClick={onClose}>Cancel</Button>

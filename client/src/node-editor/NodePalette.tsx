@@ -13,32 +13,29 @@ import {
 } from '@mantine/core';
 import { IconSearch } from '@tabler/icons-react';
 import { useNodeTypes } from './useNodeTypes';
-import type { NodeTypeInfo, NodeCategory } from './types';
+import { categoryColor, DRAG_MIME_TYPE } from './graphUtils';
+import type { EditorMode, NodeTypeInfo, NodeCategory } from './types';
 
 interface NodePaletteProps {
   onAddNode: (nodeType: NodeTypeInfo) => void;
+  /** Leaves out return nodes that can't end this kind of graph. */
+  mode?: EditorMode;
 }
 
-const categoryColors: Record<string, string> = {
-  Input: '#8880F0',         // atlantis blue
-  Condition: '#E89768',     // sunset orange
-  Transform: '#97d47d',     // elven green
-  'Flow Control': '#8880F0', // atlantis blue
-  Logic: '#e56767',         // dragonblood red
-};
-
-export function NodePalette({ onAddNode }: NodePaletteProps) {
+export function NodePalette({ onAddNode, mode }: NodePaletteProps) {
   const { categories, isLoading } = useNodeTypes();
   const [search, setSearch] = useState('');
+  const [closedCategories, setClosedCategories] = useState<string[]>([]);
 
   const filteredCategories = useMemo<NodeCategory[]>(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return categories;
     return categories
       .map((cat) => ({
         ...cat,
         nodes: cat.nodes.filter((node) => {
+          if (mode && node.terminal && node.terminal !== mode) return false;
           return (
+            !q ||
             node.label.toLowerCase().includes(q) ||
             node.type.toLowerCase().includes(q) ||
             node.category.toLowerCase().includes(q)
@@ -46,14 +43,25 @@ export function NodePalette({ onAddNode }: NodePaletteProps) {
         }),
       }))
       .filter((cat) => cat.nodes.length > 0);
-  }, [categories, search]);
+  }, [categories, search, mode]);
 
-  // When searching, expand every visible category so matches are visible.
-  // Otherwise use the natural default (all categories expanded).
+  // While searching every visible category is open, so matches can't be hidden.
+  // Otherwise categories start open and can be collapsed.
+  const searching = search.trim() !== '';
   const accordionValue = useMemo(
-    () => filteredCategories.map((c) => c.name),
-    [filteredCategories],
+    () =>
+      filteredCategories
+        .map((c) => c.name)
+        .filter((name) => searching || !closedCategories.includes(name)),
+    [filteredCategories, searching, closedCategories],
   );
+
+  const handleAccordionChange = (open: string[]) => {
+    if (searching) return;
+    setClosedCategories(
+      filteredCategories.map((c) => c.name).filter((name) => !open.includes(name)),
+    );
+  };
 
   return (
     <Stack gap={0} style={{ height: '100%', overflow: 'auto' }}>
@@ -88,9 +96,7 @@ export function NodePalette({ onAddNode }: NodePaletteProps) {
         <Accordion
           multiple
           value={accordionValue}
-          // Expanded state is fully controlled from `value`; onChange is a
-          // no-op because filtering drives which categories are open.
-          onChange={() => {}}
+          onChange={handleAccordionChange}
           variant="filled"
           styles={{ content: { padding: '4px 8px' } }}
         >
@@ -98,7 +104,7 @@ export function NodePalette({ onAddNode }: NodePaletteProps) {
             <Accordion.Item key={category.name} value={category.name}>
               <Accordion.Control>
                 <Group gap={8}>
-                  <Badge size="xs" color={categoryColors[category.name]}>
+                  <Badge size="xs" color={categoryColor(category.name)}>
                     {category.nodes.length}
                   </Badge>
                   <Text size="sm" fw={500}>
@@ -124,14 +130,11 @@ export function NodePalette({ onAddNode }: NodePaletteProps) {
                         style={{
                           cursor: 'grab',
                           transition: 'all 0.15s',
-                          borderLeft: `3px solid ${categoryColors[category.name] ?? '#868e96'}`,
+                          borderLeft: `3px solid ${categoryColor(category.name)}`,
                         }}
                         draggable
                         onDragStart={(e) => {
-                          e.dataTransfer.setData(
-                            'application/laiven-node',
-                            JSON.stringify(node),
-                          );
+                          e.dataTransfer.setData(DRAG_MIME_TYPE, node.type);
                           e.dataTransfer.effectAllowed = 'move';
                         }}
                         onClick={() => onAddNode(node)}

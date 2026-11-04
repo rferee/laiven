@@ -4,8 +4,11 @@ import { BrowserRouter } from 'react-router-dom';
 import { MantineProvider, createTheme, type MantineColorsTuple } from '@mantine/core';
 import { Notifications } from '@mantine/notifications';
 import { ModalsProvider } from '@mantine/modals';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MutationCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { notifications } from '@mantine/notifications';
 import App from './App';
+import { getApiErrorMessage, getApiErrorStatus } from './utils/errors';
+import { BASE_PATH } from './utils/navigation';
 
 import '@mantine/core/styles.css';
 import '@mantine/notifications/styles.css';
@@ -83,13 +86,41 @@ const theme = createTheme({
   // (defaultColorScheme is set on MantineProvider, not here.)
 });
 
+// The brand font comes from a stylesheet that is added from here rather than from
+// index.html, so a slow or blocked font host can't hold up the first paint.
+const fonts = document.createElement('link');
+fonts.rel = 'stylesheet';
+fonts.href = 'https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,100..800;1,100..800&display=swap';
+document.head.appendChild(fonts);
+
 const queryClient = new QueryClient({
+  mutationCache: new MutationCache({
+    // A change can cascade into data held under other keys, such as a builder edit
+    // into every word's derivatives. Nothing refetches here: each query just counts
+    // as stale from now on, so it reloads the next time a page mounts it.
+    onSuccess: () => {
+      queryClient.invalidateQueries({ refetchType: 'none' });
+    },
+    // The safety net for a mutation that handles no errors of its own. A 401 already
+    // opens the sign-in dialog.
+    onError: (error, _variables, _context, mutation) => {
+      if (mutation.options.onError || getApiErrorStatus(error) === 401) return;
+      notifications.show({
+        title: 'Error',
+        message: getApiErrorMessage(error, 'The change could not be saved. Please try again.'),
+        color: 'red',
+      });
+    },
+  }),
   defaultOptions: {
     queries: {
       staleTime: 30 * 1000, // 30 seconds — short enough to feel fresh
-      retry: 1,
+      // Repeating a 4xx only delays the error and spends rate limit.
+      retry: (failureCount, error) => {
+        const status = getApiErrorStatus(error);
+        return failureCount < 1 && !(status !== null && status >= 400 && status < 500);
+      },
       refetchOnWindowFocus: false,
-      refetchOnMount: 'always',
     },
   },
 });
@@ -100,7 +131,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       <MantineProvider theme={theme} defaultColorScheme="dark">
         <ModalsProvider>
           <Notifications position="top-right" />
-          <BrowserRouter>
+          <BrowserRouter basename={BASE_PATH || undefined}>
             <App />
           </BrowserRouter>
         </ModalsProvider>

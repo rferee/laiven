@@ -36,11 +36,6 @@ export async function getUsers(): Promise<{ items: UserRecord[]; nextCursor: str
   return { items, nextCursor: null };
 }
 
-export async function getUser(id: string): Promise<UserRecord> {
-  const { data } = await apiClient.get(`/users/${id}`);
-  return data;
-}
-
 export async function createUser(userData: CreateUserData): Promise<UserRecord> {
   const { data } = await apiClient.post('/users', userData);
   return data;

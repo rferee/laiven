@@ -6,6 +6,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import type { ReactNode } from 'react';
 import { useAuth } from '@/hooks/useAuth';
 import { useLogout } from '@/hooks/useLogout';
+import { nameInitial } from '@/utils/format';
 
 interface TopBarProps {
   /** Variant controls whether an outer `<Box component="header">` with border is rendered (standalone)
@@ -50,7 +51,7 @@ export default function TopBar({ variant = 'standalone', leading, breadcrumbs }:
           <UnstyledButton>
             <Group gap="xs" wrap="nowrap">
               <Avatar color="atlantis" radius="xl" size={32}>
-                {user?.displayName?.[0]?.toUpperCase() ?? '?'}
+                {nameInitial(user?.displayName)}
               </Avatar>
               <Text size="sm" fw={500} visibleFrom="sm">{user?.displayName}</Text>
               <IconChevronDown size={14} />
@@ -68,7 +69,7 @@ export default function TopBar({ variant = 'standalone', leading, breadcrumbs }:
             <Menu.Item leftSection={<IconUsers size={16} />} onClick={() => navigate('/users')}>Users</Menu.Item>
           )}
           <Menu.Divider />
-          <Menu.Item color="red" leftSection={<IconLogout size={16} />} onClick={() => logoutMutation.mutate()}>Logout</Menu.Item>
+          <Menu.Item color="red" leftSection={<IconLogout size={16} />} disabled={logoutMutation.isPending} onClick={() => logoutMutation.mutate()}>Logout</Menu.Item>
         </Menu.Dropdown>
       </Menu>
     </Flex>

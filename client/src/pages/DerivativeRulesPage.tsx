@@ -1,181 +1,179 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   Button,
   Group,
   Stack,
   Text,
-  Card,
-  Alert,
-  Tooltip,
-  ActionIcon,
   Badge,
-  Anchor,
   Accordion,
-  Modal,
-  TextInput,
-  Textarea,
 } from '@mantine/core';
-import { useForm } from '@mantine/form';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import {
-  IconPlus,
-  IconTrash,
-  IconAlertCircle,
-  IconTransform,
-  IconExternalLink,
-  IconGripVertical,
-} from '@tabler/icons-react';
+import { IconPlus, IconTransform } from '@tabler/icons-react';
 import {
   getDerivativeTypes,
   linkApplicabilityRule,
   unlinkApplicabilityRule,
+  updateApplicabilityRuleLink,
   reorderApplicabilityRules,
   type DerivativeType,
   type ApplicabilityRuleLink,
 } from '@/api/derivative-types';
-import { createRule, type CreateRuleData } from '@/api/rules';
+import type { RegenerationStatus } from '@/api/words';
+import { createAndLinkRule, type CreateRuleData, type Rule } from '@/api/rules';
+import LoadErrorAlert from '@/components/LoadErrorAlert';
+import RuleLinkRow from '@/components/RuleLinkRow';
+import { CreateRuleModal, UnlinkRuleModal } from '@/components/RuleLinkModals';
 import RulePickerModal from '@/components/RulePickerModal';
 import SortableList from '@/components/SortableList';
 import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
+import { useOptimisticMutation } from '@/hooks/useOptimisticMutation';
+import { useProjectRole } from '@/hooks/useProjectRole';
+import { useRegenerationReport } from '@/hooks/useRegenerationReport';
+import { queryKeys } from '@/utils/queryKeys';
 
-interface CreateFormValues {
-  name: string;
-  description: string;
-}
+type DerivativeTypesData = { items: DerivativeType[] };
+
+type WithRegeneration = { regeneration?: RegenerationStatus };
 
 export default function DerivativeRulesPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { canAdminister } = useProjectRole(projectId);
+  const { report: reportRegeneration } = useRegenerationReport(projectId);
 
   const [pickerForDt, setPickerForDt] = useState<DerivativeType | null>(null);
   const [createForDt, setCreateForDt] = useState<DerivativeType | null>(null);
   const [unlinkTarget, setUnlinkTarget] = useState<
     { dt: DerivativeType; link: ApplicabilityRuleLink } | null
   >(null);
+  const leftoverRule = useRef<Rule | null>(null);
 
-  const createForm = useForm<CreateFormValues>({
-    initialValues: { name: '', description: '' },
-    validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-    },
-  });
+  const derivativeTypesKey = queryKeys.derivativeTypes(projectId);
+  const rulesKey = ['projects', projectId, 'rules'];
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['projects', projectId, 'derivative-types'],
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
+    queryKey: derivativeTypesKey,
     queryFn: () => getDerivativeTypes(projectId!),
     enabled: !!projectId,
   });
 
   const derivativeTypes = useMemo(() => data?.items ?? [], [data]);
 
-  const defaultAccordion = useMemo(
-    () => derivativeTypes.map((dt) => dt.id),
-    [derivativeTypes],
-  );
+  // Types start open. Tracking the closed ones keeps types added later open too.
+  const [closedTypes, setClosedTypes] = useState<string[]>([]);
 
   const invalidateDt = () => {
-    queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'derivative-types'] });
-    queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
+    queryClient.invalidateQueries({ queryKey: derivativeTypesKey });
+    queryClient.invalidateQueries({ queryKey: rulesKey });
   };
 
+  // The picker shows a failure itself, and stays open.
   const linkMutation = useMutation({
     mutationFn: ({ dtId, ruleId }: { dtId: string; ruleId: string }) =>
       linkApplicabilityRule(projectId!, dtId, { ruleId }),
-    onSuccess: () => invalidateDt(),
+    onSuccess: (result) => {
+      invalidateDt();
+      reportRegeneration((result as WithRegeneration).regeneration);
+    },
+    onError: () => {},
   });
 
   const unlinkMutation = useMutation({
     mutationFn: ({ dtId, linkId }: { dtId: string; linkId: string }) =>
       unlinkApplicabilityRule(projectId!, dtId, linkId),
-    onSuccess: () => {
+    onSuccess: (result) => {
       invalidateDt();
       setUnlinkTarget(null);
+      reportRegeneration((result as WithRegeneration | undefined)?.regeneration);
     },
+    onError: () => {},
   });
 
-  const reorderMutation = useMutation({
-    mutationFn: ({ dtId, linkIds }: { dtId: string; linkIds: string[] }) =>
-      reorderApplicabilityRules(projectId!, dtId, linkIds),
-    onMutate: async ({ dtId, linkIds }) => {
-      await queryClient.cancelQueries({ queryKey: ['projects', projectId, 'derivative-types'] });
-      const previous = queryClient.getQueryData<{ items: DerivativeType[] }>([
-        'projects',
-        projectId,
-        'derivative-types',
-      ]);
-      if (previous) {
-        queryClient.setQueryData<{ items: DerivativeType[] }>(
-          ['projects', projectId, 'derivative-types'],
-          {
-            items: previous.items.map((dt) => {
-              if (dt.id !== dtId) return dt;
-              const map = new Map(dt.applicabilityRules.map((l) => [l.id, l]));
-              const reordered = linkIds
-                .map((id, i) => {
-                  const item = map.get(id);
-                  return item ? { ...item, displayOrder: i } : null;
-                })
-                .filter((l): l is ApplicabilityRuleLink => l !== null);
-              return { ...dt, applicabilityRules: reordered };
-            }),
-          },
-        );
-      }
-      return { previous };
-    },
-    onError: (_err, _vars, ctx) => {
-      if (ctx?.previous) {
-        queryClient.setQueryData(['projects', projectId, 'derivative-types'], ctx.previous);
-      }
-    },
-    onSettled: () => invalidateDt(),
+  const requiredMutation = useOptimisticMutation<
+    DerivativeTypesData,
+    { dtId: string; linkId: string; required: boolean }
+  >({
+    queryKey: derivativeTypesKey,
+    mutationFn: ({ dtId, linkId, required }) =>
+      updateApplicabilityRuleLink(projectId!, dtId, linkId, { required }),
+    apply: (current, { dtId, linkId, required }) => ({
+      items: current.items.map((dt) =>
+        dt.id !== dtId
+          ? dt
+          : {
+              ...dt,
+              applicabilityRules: dt.applicabilityRules.map((l) =>
+                l.id === linkId ? { ...l, required } : l,
+              ),
+            },
+      ),
+    }),
+    errorMessage: 'The rule could not be changed.',
+    alsoInvalidate: [rulesKey],
+    onSuccess: (result) => reportRegeneration((result as WithRegeneration).regeneration),
+  });
+
+  const reorderMutation = useOptimisticMutation<
+    DerivativeTypesData,
+    { dtId: string; linkIds: string[] }
+  >({
+    queryKey: derivativeTypesKey,
+    mutationFn: ({ dtId, linkIds }) => reorderApplicabilityRules(projectId!, dtId, linkIds),
+    apply: (current, { dtId, linkIds }) => ({
+      items: current.items.map((dt) => {
+        if (dt.id !== dtId) return dt;
+        const map = new Map(dt.applicabilityRules.map((l) => [l.id, l]));
+        return {
+          ...dt,
+          applicabilityRules: linkIds.flatMap((id, i) => {
+            const item = map.get(id);
+            return item ? [{ ...item, displayOrder: i }] : [];
+          }),
+        };
+      }),
+    }),
+    errorMessage: 'The new order could not be saved.',
+    alsoInvalidate: [rulesKey],
   });
 
   const createAndLinkMutation = useMutation({
-    mutationFn: async ({
-      dtId,
-      payload,
-    }: {
-      dtId: string;
-      payload: CreateRuleData;
-    }) => {
-      const created = await createRule(projectId!, payload);
-      await linkApplicabilityRule(projectId!, dtId, { ruleId: created.id });
-      return created;
-    },
+    mutationFn: ({ dtId, payload }: { dtId: string; payload: CreateRuleData }) =>
+      createAndLinkRule(
+        projectId!,
+        payload,
+        (ruleId) => linkApplicabilityRule(projectId!, dtId, { ruleId }),
+        leftoverRule,
+      ),
     onSuccess: (created) => {
-      invalidateDt();
       setCreateForDt(null);
-      createForm.reset();
       navigate(`/projects/${projectId}/rules/${created.id}/editor`);
     },
+    onError: () => {},
+    onSettled: invalidateDt,
   });
 
-  const handleReorder = (dtId: string, newIds: string[]) => {
-    reorderMutation.mutate({ dtId, linkIds: newIds });
+  const closeUnlink = () => {
+    setUnlinkTarget(null);
+    unlinkMutation.reset();
   };
 
-  const handleCreate = (values: CreateFormValues) => {
-    if (!createForDt) return;
-    createAndLinkMutation.mutate({
-      dtId: createForDt.id,
-      payload: {
-        name: values.name.trim(),
-        description: values.description.trim() || null,
-        graph: { nodes: [], edges: [] },
-      },
-    });
+  const closeCreateModal = () => {
+    setCreateForDt(null);
+    createAndLinkMutation.reset();
   };
 
-  if (error) {
+  if (error && !data) {
     return (
-      <Alert icon={<IconAlertCircle size={18} />} color="red" title="Error loading derivative rules">
-        {(error as Error).message}
-      </Alert>
+      <LoadErrorAlert
+        error={error}
+        fallback="The derivative rules could not be loaded."
+        onRetry={() => void refetch()}
+        retrying={isFetching}
+      />
     );
   }
 
@@ -201,7 +199,15 @@ export default function DerivativeRulesPage() {
           }}
         />
       ) : (
-        <Accordion variant="separated" radius="md" multiple defaultValue={defaultAccordion}>
+        <Accordion
+          variant="separated"
+          radius="md"
+          multiple
+          value={derivativeTypes.map((dt) => dt.id).filter((id) => !closedTypes.includes(id))}
+          onChange={(open) =>
+            setClosedTypes(derivativeTypes.map((dt) => dt.id).filter((id) => !open.includes(id)))
+          }
+        >
           {derivativeTypes.map((dt) => {
             const sorted = [...dt.applicabilityRules].sort(
               (a, b) => a.displayOrder - b.displayOrder,
@@ -228,96 +234,39 @@ export default function DerivativeRulesPage() {
                     ) : (
                       <SortableList
                         items={sorted}
-                        onReorder={(newIds) => handleReorder(dt.id, newIds)}
+                        onReorder={(linkIds) => reorderMutation.mutate({ dtId: dt.id, linkIds })}
                         renderItem={(link, isDragging, dragHandle) => (
-                          <Card
-                            withBorder
-                            radius="sm"
-                            p="xs"
-                            style={{
-                              backgroundColor: isDragging
-                                ? 'var(--mantine-color-body)'
-                                : undefined,
+                          <RuleLinkRow
+                            name={link.ruleName}
+                            enabled={link.ruleEnabled}
+                            required={link.required}
+                            requiredTooltip={{
+                              on: 'Required - the derivative only applies when this rule passes',
+                              off: 'Optional - informational, never affects whether it applies',
                             }}
-                          >
-                            <Group justify="space-between" wrap="nowrap" gap="sm">
-                              <Group
-                                gap="xs"
-                                wrap="nowrap"
-                                style={{ flex: 1, minWidth: 0 }}
-                              >
-                                <ActionIcon
-                                  variant="subtle"
-                                  color="gray"
-                                  size="sm"
-                                  ref={dragHandle.ref}
-                                  {...dragHandle.attributes}
-                                  {...dragHandle.listeners}
-                                  style={dragHandle.style}
-                                  aria-label="Drag to reorder"
-                                >
-                                  <IconGripVertical size={16} />
-                                </ActionIcon>
-                                <Anchor
-                                  size="sm"
-                                  fw={500}
-                                  onClick={() =>
-                                    navigate(
-                                      `/projects/${projectId}/rules/${link.ruleId}/editor`,
-                                    )
-                                  }
-                                  style={{ minWidth: 0, flexShrink: 1 }}
-                                >
-                                  <Text span truncate>
-                                    {link.ruleName}
-                                  </Text>
-                                </Anchor>
-                                {!link.ruleEnabled && (
-                                  <Badge size="xs" variant="light" color="gray">
-                                    Disabled
-                                  </Badge>
-                                )}
-                              </Group>
-                              <Group gap="xs" wrap="nowrap">
-                                <Tooltip label="Open in editor">
-                                  <ActionIcon
-                                    variant="subtle"
-                                    size="sm"
-                                    color="blue"
-                                    onClick={() =>
-                                      navigate(
-                                        `/projects/${projectId}/rules/${link.ruleId}/editor`,
-                                      )
-                                    }
-                                  >
-                                    <IconExternalLink size={14} />
-                                  </ActionIcon>
-                                </Tooltip>
-                                <Tooltip label="Unlink rule">
-                                  <ActionIcon
-                                    variant="subtle"
-                                    size="sm"
-                                    color="red"
-                                    onClick={() => setUnlinkTarget({ dt, link })}
-                                  >
-                                    <IconTrash size={14} />
-                                  </ActionIcon>
-                                </Tooltip>
-                              </Group>
-                            </Group>
-                          </Card>
+                            isDragging={isDragging}
+                            dragHandle={dragHandle}
+                            canEdit={canAdminister}
+                            onRequiredChange={(required) =>
+                              requiredMutation.mutate({ dtId: dt.id, linkId: link.id, required })
+                            }
+                            onOpen={() => navigate(`/projects/${projectId}/rules/${link.ruleId}/editor`)}
+                            onUnlink={() => setUnlinkTarget({ dt, link })}
+                          />
                         )}
                       />
                     )}
-                    <Button
-                      variant="light"
-                      size="xs"
-                      leftSection={<IconPlus size={14} />}
-                      onClick={() => setPickerForDt(dt)}
-                      mt={4}
-                    >
-                      Add rule
-                    </Button>
+                    {canAdminister && (
+                      <Button
+                        variant="light"
+                        size="xs"
+                        leftSection={<IconPlus size={14} />}
+                        onClick={() => setPickerForDt(dt)}
+                        mt={4}
+                      >
+                        Add rule
+                      </Button>
+                    )}
                   </Stack>
                 </Accordion.Panel>
               </Accordion.Item>
@@ -329,117 +278,50 @@ export default function DerivativeRulesPage() {
       <RulePickerModal
         opened={!!pickerForDt}
         onClose={() => setPickerForDt(null)}
-        onPick={(ruleId) => {
-          if (pickerForDt) {
-            linkMutation.mutate({ dtId: pickerForDt.id, ruleId });
-          }
-        }}
-        onCreateNew={() => {
-          const dt = pickerForDt;
-          setPickerForDt(null);
-          if (dt) {
-            createForm.reset();
-            setCreateForDt(dt);
-          }
-        }}
+        onPick={(ruleId) =>
+          pickerForDt ? linkMutation.mutateAsync({ dtId: pickerForDt.id, ruleId }) : undefined
+        }
+        onCreateNew={() => setCreateForDt(pickerForDt)}
         excludeRuleIds={pickerForDt?.applicabilityRules.map((l) => l.ruleId) ?? []}
         title={pickerForDt ? `Add applicability rule - ${pickerForDt.name}` : 'Add rule'}
       />
 
-      {/* Inline create modal */}
-      <Modal
+      <CreateRuleModal
         opened={!!createForDt}
-        onClose={() => {
-          setCreateForDt(null);
-          createForm.reset();
+        onClose={closeCreateModal}
+        onSubmit={(values) => {
+          if (createForDt) {
+            createAndLinkMutation.mutate({
+              dtId: createForDt.id,
+              payload: { ...values, graph: { nodes: [], edges: [] } },
+            });
+          }
         }}
         title={createForDt ? `Create rule for ${createForDt.name}` : 'Create rule'}
-        size="md"
-      >
-        <form onSubmit={createForm.onSubmit(handleCreate)}>
-          <Stack gap="md">
-            <TextInput
-              label="Name"
-              placeholder="e.g. Noun Check"
-              withAsterisk
-              autoFocus
-              {...createForm.getInputProps('name')}
-            />
-            <Textarea
-              label="Description"
-              placeholder="Optional description"
-              autosize
-              minRows={2}
-              {...createForm.getInputProps('description')}
-            />
-            <Text size="xs" c="dimmed">
-              The new rule will be added to the library and linked to this
-              derivative type as an applicability rule.
-            </Text>
-            {createAndLinkMutation.isError && (
-              <Alert color="red" variant="light">
-                {(createAndLinkMutation.error as Error).message}
-              </Alert>
-            )}
-            <Group justify="flex-end" gap="sm">
-              <Button
-                variant="default"
-                onClick={() => {
-                  setCreateForDt(null);
-                  createForm.reset();
-                }}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" loading={createAndLinkMutation.isPending}>
-                Create & open editor
-              </Button>
-            </Group>
-          </Stack>
-        </form>
-      </Modal>
+        namePlaceholder="e.g. Noun Check"
+        hint="The new rule is linked to this derivative type but starts disabled, so it can't change any derivative. Finish its graph in the editor, then enable it."
+        loading={createAndLinkMutation.isPending}
+        error={createAndLinkMutation.error}
+      />
 
-      {/* Unlink confirmation */}
-      <Modal
+      <UnlinkRuleModal
         opened={!!unlinkTarget}
-        onClose={() => setUnlinkTarget(null)}
+        onClose={closeUnlink}
+        onConfirm={() =>
+          unlinkTarget &&
+          unlinkMutation.mutate({ dtId: unlinkTarget.dt.id, linkId: unlinkTarget.link.id })
+        }
         title="Unlink applicability rule"
-        size="sm"
+        loading={unlinkMutation.isPending}
+        error={unlinkMutation.error}
       >
-        <Stack gap="md">
-          <Text>
-            Remove{' '}
-            <Text span fw={600}>
-              {unlinkTarget?.link.ruleName}
-            </Text>{' '}
-            from <Text span fw={600}>{unlinkTarget?.dt.name}</Text>? The rule itself will
-            remain in the library.
-          </Text>
-          {unlinkMutation.isError && (
-            <Alert color="red" variant="light">
-              {(unlinkMutation.error as Error).message}
-            </Alert>
-          )}
-          <Group justify="flex-end" gap="sm">
-            <Button variant="default" onClick={() => setUnlinkTarget(null)}>
-              Cancel
-            </Button>
-            <Button
-              color="red"
-              loading={unlinkMutation.isPending}
-              onClick={() =>
-                unlinkTarget &&
-                unlinkMutation.mutate({
-                  dtId: unlinkTarget.dt.id,
-                  linkId: unlinkTarget.link.id,
-                })
-              }
-            >
-              Unlink
-            </Button>
-          </Group>
-        </Stack>
-      </Modal>
+        Remove{' '}
+        <Text span fw={600}>
+          {unlinkTarget?.link.ruleName}
+        </Text>{' '}
+        from <Text span fw={600}>{unlinkTarget?.dt.name}</Text>? The rule itself will
+        remain in the library.
+      </UnlinkRuleModal>
     </Stack>
   );
 }

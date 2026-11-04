@@ -15,14 +15,19 @@ interface BulkSelectionToolbarProps {
   count: number;
   /** Singular noun — pluralised with an `s` when count !== 1. E.g. "word", "user". */
   noun: string;
+  /** Shown after the count, e.g. "(2 hidden by the search)". */
+  note?: string;
   onClear: () => void;
+  clearDisabled?: boolean;
   actions: BulkAction[];
 }
 
 export default function BulkSelectionToolbar({
   count,
   noun,
+  note,
   onClear,
+  clearDisabled,
   actions,
 }: BulkSelectionToolbarProps) {
   return (
@@ -31,7 +36,7 @@ export default function BulkSelectionToolbar({
         <Paper withBorder radius="md" p="sm" shadow="sm" style={styles}>
           <Group justify="space-between" wrap="nowrap">
             <Text size="sm" fw={500}>
-              {count} {noun}{count !== 1 ? 's' : ''} selected
+              {count} {noun}{count !== 1 ? 's' : ''} selected{note ? ` ${note}` : ''}
             </Text>
             <Group gap="xs" wrap="nowrap">
               {actions.map((a, i) => (
@@ -53,6 +58,7 @@ export default function BulkSelectionToolbar({
                 color="gray"
                 leftSection={<IconX size={14} />}
                 onClick={onClear}
+                disabled={clearDisabled}
               >
                 Clear
               </Button>

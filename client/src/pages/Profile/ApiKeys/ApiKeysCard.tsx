@@ -10,21 +10,43 @@ import { notifications } from '@mantine/notifications';
 import { getApiKeys, deleteApiKey, type ApiKey, type ApiKeyCreateResponse } from '@/api/auth';
 import { getProjects, type Project } from '@/api/projects';
 import { formatRelative } from '@/utils/format';
-import { getApiErrorMessage } from '@/utils/errors';
+import { getApiErrorMessage, getApiErrorStatus } from '@/utils/errors';
+import { isRoleAbove, projectRoleLabel } from '@/utils/roles';
 import CreateApiKeyModal from './CreateApiKeyModal';
 import RevealApiKeyModal from './RevealApiKeyModal';
 
 function ScopeCell({ apiKey, projects }: { apiKey: ApiKey; projects: Project[] }) {
   if (!apiKey.projectId) {
-    return <Badge variant="light" color="gray">All projects</Badge>;
+    return (
+      <Tooltip label="Has the same access as your account">
+        <Badge variant="light" color="gray">All projects</Badge>
+      </Tooltip>
+    );
   }
   const project = projects.find((p) => p.id === apiKey.projectId);
-  const projectLabel = project?.name ?? 'Project deleted';
-  const projectColor = project ? undefined : 'gray';
+  if (!project) {
+    return (
+      <Tooltip label="The project was deleted or you are no longer a member, so this key can't reach it">
+        <Badge variant="light" color="gray">Project unavailable</Badge>
+      </Tooltip>
+    );
+  }
+  // The server caps a scoped key at its owner's role. Instance admins have no role in
+  // the project list and aren't capped.
+  const actsAs = isRoleAbove(apiKey.role, project.role) ? project.role : null;
   return (
     <Group gap={4} wrap="nowrap">
-      <Badge variant="light" color={projectColor}>{projectLabel}</Badge>
-      {apiKey.role && <Badge variant="outline" size="sm">{apiKey.role}</Badge>}
+      <Badge variant="light">{project.name}</Badge>
+      {apiKey.role && (
+        <Tooltip label="The most this key may do. It can never do more than your own role in the project.">
+          <Badge variant="outline" size="sm">{apiKey.role}</Badge>
+        </Tooltip>
+      )}
+      {actsAs && (
+        <Tooltip label="Your role in this project is lower than this key's, so that is what the key can do">
+          <Badge variant="light" color="sunset" size="sm">acts as {projectRoleLabel(actsAs)}</Badge>
+        </Tooltip>
+      )}
     </Group>
   );
 }
@@ -51,6 +73,7 @@ export default function ApiKeysCard() {
       notifications.show({ color: 'green', message: 'API key revoked.' });
     },
     onError: (err: unknown) => {
+      if (getApiErrorStatus(err) === 401) return;
       notifications.show({
         color: 'red',
         title: 'Revoke failed',

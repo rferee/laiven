@@ -6,8 +6,6 @@ import {
   Stack,
   Text,
   TextInput,
-  NumberInput,
-  Textarea,
   Select,
   Modal,
   ActionIcon,
@@ -17,250 +15,49 @@ import {
   SegmentedControl,
   Switch,
 } from '@mantine/core';
-import { useForm } from '@mantine/form';
-import { useDisclosure } from '@mantine/hooks';
+import { useForm, type UseFormReturnType } from '@mantine/form';
+import { randomId, useDisclosure } from '@mantine/hooks';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   IconPlus,
-  IconAlertCircle,
   IconDatabase,
   IconGripVertical,
 } from '@tabler/icons-react';
+import DeleteConfirmModal, { confirmAction, confirmDiscardChanges } from '@/components/DeleteConfirmModal';
+import LoadErrorAlert from '@/components/LoadErrorAlert';
 import SortableList from '@/components/SortableList';
 import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
-import DeleteConfirmModal from '@/components/DeleteConfirmModal';
 import ExpandableCrudRow from '@/components/ExpandableCrudRow';
+import { useRegenerationReport } from '@/hooks/useRegenerationReport';
+import { getApiErrorMessage } from '@/utils/errors';
 import {
   getVariables,
   createVariable,
   updateVariable,
   deleteVariable,
   type Variable,
-  type VariableItem,
   type CreateVariableData,
   type UpdateVariableData,
 } from '@/api/variables';
 
-function addItem(
-  formItems: string[],
-  setFormItems: (items: string[]) => void,
-  value: string,
-  clearInput: () => void,
-) {
-  const trimmed = value.trim();
-  if (!trimmed) return;
-  setFormItems([...formItems, trimmed]);
-  clearInput();
-}
+/** These errors show in the form, so the app-wide notification stays out of it. */
+const shownInForm = () => undefined;
 
-function removeItem(
-  formItems: string[],
-  setFormItems: (items: string[]) => void,
-  index: number,
-) {
-  setFormItems(formItems.filter((_, i) => i !== index));
-}
-
-function ConstantValueInput({
-  value,
-  onChange,
-  dataType,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  dataType: Variable['dataType'];
-}) {
-  if (dataType === 'integer') {
-    return (
-      <NumberInput
-        label="Value"
-        size="sm"
-        value={value === '' ? '' : Number(value)}
-        onChange={(val) => onChange(String(val))}
-      />
-    );
-  }
-  if (dataType === 'boolean') {
-    return (
-      <Switch
-        label="Value"
-        size="sm"
-        checked={value.toLowerCase() === 'true'}
-        onChange={(e) => onChange(e.currentTarget.checked ? 'true' : 'false')}
-      />
-    );
-  }
-  return (
-    <TextInput
-      label="Value"
-      size="sm"
-      placeholder="Enter constant value"
-      value={value}
-      onChange={(e) => onChange(e.currentTarget.value)}
-    />
-  );
-}
-
-function ItemsEditor({
-  items,
-  setItems,
-  inputValue,
-  setInputValue,
-  dataType = 'string',
-}: {
-  items: string[];
-  setItems: (items: string[]) => void;
-  inputValue: string;
-  setInputValue: (v: string) => void;
-  dataType?: Variable['dataType'];
-}) {
-  const sortableItems = items.map((value, i) => ({ id: `item-${i}`, value, index: i }));
-
-  const handleItemReorder = (newIds: string[]) => {
-    const reordered = newIds.map((id) => {
-      const idx = parseInt(id.replace('item-', ''), 10);
-      return items[idx];
-    });
-    setItems(reordered);
-  };
-
-  const renderItemInput = (value: string, onChange: (v: string) => void) => {
-    if (dataType === 'integer') {
-      return (
-        <NumberInput
-          size="xs"
-          value={value === '' ? '' : Number(value)}
-          style={{ flex: 1 }}
-          onChange={(val) => onChange(String(val))}
-        />
-      );
-    }
-    if (dataType === 'boolean') {
-      return (
-        <Select
-          size="xs"
-          value={value.toLowerCase() === 'true' ? 'true' : 'false'}
-          data={[
-            { value: 'true', label: 'True' },
-            { value: 'false', label: 'False' },
-          ]}
-          style={{ flex: 1 }}
-          onChange={(val) => onChange(val ?? 'false')}
-        />
-      );
-    }
-    return (
-      <TextInput
-        size="xs"
-        value={value}
-        style={{ flex: 1 }}
-        onChange={(e) => onChange(e.currentTarget.value)}
-      />
-    );
-  };
-
-  return (
-    <Box>
-      <Text size="sm" fw={500} mb={4}>
-        Items ({items.length})
-      </Text>
-      <Stack gap={4}>
-        {items.length > 0 && (
-          <SortableList
-            items={sortableItems}
-            onReorder={handleItemReorder}
-            renderItem={(item, _isDragging, dragHandleProps) => (
-              <Group gap="xs" wrap="nowrap">
-                <ActionIcon
-                  variant="subtle"
-                  size="xs"
-                  color="gray"
-                  ref={dragHandleProps.ref}
-                  {...dragHandleProps.attributes}
-                  {...dragHandleProps.listeners}
-                  style={dragHandleProps.style}
-                >
-                  <IconGripVertical size={14} />
-                </ActionIcon>
-                {renderItemInput(item.value, (v) => {
-                  const updated = [...items];
-                  updated[item.index] = v;
-                  setItems(updated);
-                })}
-                <CloseButton size="xs" onClick={() => removeItem(items, setItems, item.index)} />
-              </Group>
-            )}
-          />
-        )}
-        <Group gap="xs" wrap="nowrap">
-          <Box w={24} />
-          {dataType === 'boolean' ? (
-            <Select
-              size="xs"
-              placeholder="Add new item..."
-              value={inputValue || null}
-              data={[
-                { value: 'true', label: 'True' },
-                { value: 'false', label: 'False' },
-              ]}
-              style={{ flex: 1 }}
-              onChange={(val) => {
-                if (val) {
-                  addItem(items, setItems, val, () => setInputValue(''));
-                }
-              }}
-            />
-          ) : dataType === 'integer' ? (
-            <NumberInput
-              size="xs"
-              placeholder="Add new item..."
-              value={inputValue === '' ? '' : Number(inputValue)}
-              style={{ flex: 1 }}
-              onChange={(val) => setInputValue(String(val))}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addItem(items, setItems, inputValue, () => setInputValue(''));
-                }
-              }}
-            />
-          ) : (
-            <TextInput
-              size="xs"
-              placeholder="Add new item..."
-              value={inputValue}
-              style={{ flex: 1 }}
-              onChange={(e) => setInputValue(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addItem(items, setItems, inputValue, () => setInputValue(''));
-                }
-              }}
-            />
-          )}
-          {dataType !== 'boolean' && (
-            <Button
-              size="compact-xs"
-              variant="light"
-              onClick={() => addItem(items, setItems, inputValue, () => setInputValue(''))}
-            >
-              Add
-            </Button>
-          )}
-        </Group>
-      </Stack>
-    </Box>
-  );
-}
+const MAX_NAME_LENGTH = 255;
+const MAX_ITEM_LENGTH = 1000;
 
 const DATA_TYPES: { value: Variable['dataType']; label: string }[] = [
   { value: 'string', label: 'String' },
   { value: 'one-of', label: 'One-of' },
   { value: 'integer', label: 'Integer' },
   { value: 'boolean', label: 'Boolean' },
+];
+
+const BOOLEAN_OPTIONS = [
+  { value: 'true', label: 'True' },
+  { value: 'false', label: 'False' },
 ];
 
 const KIND_OPTIONS = [
@@ -275,39 +72,365 @@ const TYPE_COLORS: Record<string, string> = {
   boolean: 'orange',
 };
 
-interface CreateFormValues {
+/** `id` keeps a row's identity while the list is reordered. */
+interface FormItem {
+  id: string;
+  value: string;
+}
+
+/** A constant is an item list that holds one value, so switching kind can't lose track of it. */
+interface VariableFormValues {
   name: string;
   kind: 'constant' | 'array';
   dataType: Variable['dataType'];
-  description: string;
-  items: string[];
-  constantValue: string;
+  items: FormItem[];
 }
 
-interface EditFormValues {
-  name: string;
-  kind: 'constant' | 'array';
-  dataType: Variable['dataType'];
-  description: string;
-  items: string[];
-  constantValue: string;
+function quoted(value: string): string {
+  return `"${value.length > 40 ? `${value.slice(0, 40)}...` : value}"`;
 }
 
-function itemsToStrings(items: VariableItem[]): string[] {
-  return items.map((item) => String(item.value));
+/** Values are never converted: one that doesn't fit the data type is reported as it stands. */
+function valueProblem(value: string, dataType: Variable['dataType']): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return 'Value is required';
+  if (trimmed.length > MAX_ITEM_LENGTH) return `A value must be at most ${MAX_ITEM_LENGTH} characters`;
+  if (dataType === 'integer' && !(/^[+-]?\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed)))) {
+    return `${quoted(trimmed)} is not a whole number`;
+  }
+  if (dataType === 'boolean' && trimmed !== 'true' && trimmed !== 'false') {
+    return `${quoted(trimmed)} is not true or false`;
+  }
+  return null;
 }
 
-function stringsToItems(strings: string[], dataType: Variable['dataType']): VariableItem[] {
-  return strings.map((s) => {
-    let value: string | number | boolean = s;
-    if (dataType === 'integer') {
-      value = parseInt(s, 10);
-      if (isNaN(value)) value = 0;
-    } else if (dataType === 'boolean') {
-      value = s.toLowerCase() === 'true';
-    }
-    return { value };
+/** The problem of each row. A repeated value is reported on its later rows. */
+function itemProblems(items: FormItem[], dataType: Variable['dataType']): (string | null)[] {
+  const seen = new Set<string>();
+  return items.map((item) => {
+    const trimmed = item.value.trim();
+    if (seen.has(trimmed)) return `${quoted(trimmed)} is already in the list`;
+    seen.add(trimmed);
+    return valueProblem(item.value, dataType);
   });
+}
+
+function validateItems(items: FormItem[], values: VariableFormValues): string | null {
+  if (values.kind === 'constant') {
+    // The switch shows an unset boolean as false, and that is what gets saved.
+    if (values.dataType === 'boolean' && items.length === 0) return null;
+    return valueProblem(items[0]?.value ?? '', values.dataType);
+  }
+  return itemProblems(items, values.dataType).some(Boolean) ? 'Fix the highlighted values' : null;
+}
+
+function toItemsPayload({ kind, dataType, items }: VariableFormValues) {
+  if (kind === 'constant' && dataType === 'boolean' && items.length === 0) return [{ value: 'false' }];
+  return items.map((item) => ({ value: item.value.trim() }));
+}
+
+function useVariableForm() {
+  return useForm<VariableFormValues>({
+    initialValues: {
+      name: '',
+      kind: 'array',
+      dataType: 'string',
+      items: [],
+    },
+    validate: {
+      name: (v) => {
+        if (!v.trim()) return 'Name is required';
+        return v.trim().length > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
+      },
+      items: validateItems,
+    },
+  });
+}
+
+interface ConstantValueInputProps {
+  value: string;
+  onChange: (value: string) => void;
+  dataType: Variable['dataType'];
+  error?: string | null;
+}
+
+function ConstantValueInput({ value, onChange, dataType, error }: ConstantValueInputProps) {
+  if (dataType === 'boolean') {
+    return (
+      <Switch
+        label="Value"
+        size="sm"
+        checked={value === 'true'}
+        onChange={(e) => onChange(e.currentTarget.checked ? 'true' : 'false')}
+        error={error}
+      />
+    );
+  }
+  return (
+    <TextInput
+      label="Value"
+      size="sm"
+      withAsterisk
+      inputMode={dataType === 'integer' ? 'numeric' : undefined}
+      placeholder={dataType === 'integer' ? 'Whole number' : 'Enter constant value'}
+      value={value}
+      onChange={(e) => onChange(e.currentTarget.value)}
+      error={error}
+    />
+  );
+}
+
+interface ItemValueInputProps {
+  value: string;
+  onChange: (value: string) => void;
+  dataType: Variable['dataType'];
+  error: string | null;
+}
+
+function ItemValueInput({ value, onChange, dataType, error }: ItemValueInputProps) {
+  if (dataType === 'boolean') {
+    return (
+      <Select
+        size="xs"
+        value={value === 'true' || value === 'false' ? value : null}
+        data={BOOLEAN_OPTIONS}
+        allowDeselect={false}
+        style={{ flex: 1 }}
+        onChange={(val) => onChange(val ?? '')}
+        error={error}
+      />
+    );
+  }
+  return (
+    <TextInput
+      size="xs"
+      inputMode={dataType === 'integer' ? 'numeric' : undefined}
+      value={value}
+      style={{ flex: 1 }}
+      onChange={(e) => onChange(e.currentTarget.value)}
+      error={error}
+    />
+  );
+}
+
+interface ItemsEditorProps {
+  items: FormItem[];
+  onChange: (items: FormItem[]) => void;
+  dataType: Variable['dataType'];
+  error?: string | null;
+}
+
+function ItemsEditor({ items, onChange, dataType, error }: ItemsEditorProps) {
+  const [newValue, setNewValue] = useState('');
+  const [newValueError, setNewValueError] = useState<string | null>(null);
+
+  const problems = itemProblems(items, dataType);
+  const problemById = new Map(items.map((item, index) => [item.id, problems[index]]));
+
+  const addItem = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const problem = items.some((item) => item.value.trim() === trimmed)
+      ? `${quoted(trimmed)} is already in the list`
+      : valueProblem(trimmed, dataType);
+    setNewValueError(problem);
+    if (problem) return;
+    onChange([...items, { id: randomId(), value: trimmed }]);
+    setNewValue('');
+  };
+
+  const handleNewValueChange = (value: string) => {
+    setNewValue(value);
+    setNewValueError(null);
+  };
+
+  const handleNewValueKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addItem(newValue);
+    }
+  };
+
+  const handleReorder = (newIds: string[]) => {
+    const byId = new Map(items.map((item) => [item.id, item]));
+    onChange(newIds.map((id) => byId.get(id)!));
+  };
+
+  return (
+    <Box>
+      <Text size="sm" fw={500} mb={4}>
+        Items ({items.length})
+      </Text>
+      <Stack gap={4}>
+        {items.length > 0 && (
+          <SortableList
+            items={items}
+            onReorder={handleReorder}
+            renderItem={(item, _isDragging, dragHandleProps) => (
+              <Group gap="xs" wrap="nowrap" align="flex-start">
+                <ActionIcon
+                  variant="subtle"
+                  size="xs"
+                  color="gray"
+                  mt={4}
+                  ref={dragHandleProps.ref}
+                  {...dragHandleProps.attributes}
+                  {...dragHandleProps.listeners}
+                  style={dragHandleProps.style}
+                  aria-label={`Reorder ${item.value}`}
+                >
+                  <IconGripVertical size={14} />
+                </ActionIcon>
+                <ItemValueInput
+                  value={item.value}
+                  dataType={dataType}
+                  error={problemById.get(item.id) ?? null}
+                  onChange={(value) =>
+                    onChange(items.map((other) => (other.id === item.id ? { ...other, value } : other)))
+                  }
+                />
+                <CloseButton
+                  size="xs"
+                  mt={4}
+                  aria-label={`Remove ${item.value}`}
+                  onClick={() => onChange(items.filter((other) => other.id !== item.id))}
+                />
+              </Group>
+            )}
+          />
+        )}
+        <Group gap="xs" wrap="nowrap" align="flex-start">
+          <Box w={24} style={{ flexShrink: 0 }} />
+          {dataType === 'boolean' ? (
+            <Select
+              size="xs"
+              placeholder="Add new item..."
+              value={null}
+              data={BOOLEAN_OPTIONS}
+              style={{ flex: 1 }}
+              error={newValueError}
+              onChange={(val) => val && addItem(val)}
+            />
+          ) : (
+            <TextInput
+              size="xs"
+              inputMode={dataType === 'integer' ? 'numeric' : undefined}
+              placeholder="Add new item..."
+              value={newValue}
+              style={{ flex: 1 }}
+              error={newValueError}
+              onChange={(e) => handleNewValueChange(e.currentTarget.value)}
+              onKeyDown={handleNewValueKeyDown}
+            />
+          )}
+          {dataType !== 'boolean' && (
+            <Button size="compact-xs" variant="light" mt={3} onClick={() => addItem(newValue)}>
+              Add
+            </Button>
+          )}
+        </Group>
+        {error && (
+          <Text size="xs" c="red">
+            {error}
+          </Text>
+        )}
+      </Stack>
+    </Box>
+  );
+}
+
+interface VariableFormProps {
+  form: UseFormReturnType<VariableFormValues>;
+  onSubmit: (values: VariableFormValues) => void;
+  isPending: boolean;
+  errorMessage?: string;
+  onCancel: () => void;
+  submitLabel: string;
+  isCreate: boolean;
+}
+
+function VariableForm({ form, onSubmit, isPending, errorMessage, onCancel, submitLabel, isCreate }: VariableFormProps) {
+  const buttonSize = isCreate ? 'sm' : 'xs';
+  const { kind, dataType, items } = form.values;
+  const constantValue = items[0]?.value ?? '';
+
+  const handleKindChange = (next: VariableFormValues['kind']) => {
+    if (next === 'constant' && items.length > 1) {
+      confirmAction({
+        title: 'Keep only the first value?',
+        message: `A constant holds one value. Switching keeps ${quoted(items[0].value)} and removes the other ${items.length - 1} when you save.`,
+        confirmLabel: 'Switch to constant',
+        onConfirm: () => form.setValues({ kind: next, items: [items[0]] }),
+      });
+      return;
+    }
+    form.setFieldValue('kind', next);
+  };
+
+  const handleConstantChange = (value: string) => {
+    form.setFieldValue('items', value === '' ? [] : [{ id: items[0]?.id ?? randomId(), value }]);
+  };
+
+  return (
+    <form onSubmit={form.onSubmit(onSubmit)}>
+      <Stack gap="sm">
+        <TextInput
+          label="Name"
+          placeholder="e.g. Vowels, Consonant Classes"
+          withAsterisk
+          autoFocus={isCreate}
+          {...form.getInputProps('name')}
+        />
+        <Box>
+          <Text size="sm" fw={500} mb={4}>
+            Kind
+          </Text>
+          <SegmentedControl
+            fullWidth
+            size="xs"
+            data={KIND_OPTIONS}
+            value={kind}
+            onChange={(val) => handleKindChange(val as VariableFormValues['kind'])}
+          />
+        </Box>
+        <Select
+          label="Data Type"
+          data={DATA_TYPES}
+          withAsterisk
+          allowDeselect={false}
+          {...form.getInputProps('dataType')}
+        />
+        {kind === 'constant' ? (
+          <ConstantValueInput
+            value={constantValue}
+            onChange={handleConstantChange}
+            dataType={dataType}
+            error={(form.errors.items as string | undefined) ?? (constantValue ? valueProblem(constantValue, dataType) : null)}
+          />
+        ) : (
+          <ItemsEditor
+            items={items}
+            onChange={(next) => form.setFieldValue('items', next)}
+            dataType={dataType}
+            error={form.errors.items as string | undefined}
+          />
+        )}
+        {errorMessage && (
+          <Alert color="red" variant="light">
+            {errorMessage}
+          </Alert>
+        )}
+        <Group justify="flex-end" gap="sm">
+          <Button variant="default" size={buttonSize} onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button type="submit" size={buttonSize} loading={isPending}>
+            {submitLabel}
+          </Button>
+        </Group>
+      </Stack>
+    </form>
+  );
 }
 
 export default function VariablesPage() {
@@ -316,10 +439,9 @@ export default function VariablesPage() {
   const [createOpened, { open: openCreate, close: closeCreate }] = useDisclosure(false);
   const [deleteTarget, setDeleteTarget] = useState<Variable | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [newItemValue, setNewItemValue] = useState('');
-  const [editNewItemValue, setEditNewItemValue] = useState('');
+  const { report: reportRegeneration } = useRegenerationReport(projectId);
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch, isRefetching } = useQuery({
     queryKey: ['projects', projectId, 'variables'],
     queryFn: () => getVariables(projectId!),
     enabled: !!projectId,
@@ -327,33 +449,8 @@ export default function VariablesPage() {
 
   const variables = data?.items ?? [];
 
-  const createForm = useForm<CreateFormValues>({
-    initialValues: {
-      name: '',
-      kind: 'array',
-      dataType: 'string',
-      description: '',
-      items: [],
-      constantValue: '',
-    },
-    validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-    },
-  });
-
-  const editForm = useForm<EditFormValues>({
-    initialValues: {
-      name: '',
-      kind: 'array',
-      dataType: 'string',
-      description: '',
-      items: [],
-      constantValue: '',
-    },
-    validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-    },
-  });
+  const createForm = useVariableForm();
+  const editForm = useVariableForm();
 
   const createMutation = useMutation({
     mutationFn: (payload: CreateVariableData) => createVariable(projectId!, payload),
@@ -361,79 +458,97 @@ export default function VariablesPage() {
       queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'variables'] });
       closeCreate();
       createForm.reset();
-      setNewItemValue('');
     },
+    onError: shownInForm,
   });
 
   const updateMutation = useMutation({
     mutationFn: ({ id, payload }: { id: string; payload: UpdateVariableData }) =>
       updateVariable(projectId!, id, payload),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      reportRegeneration(updated.regeneration);
       queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'variables'] });
       setExpandedId(null);
-      setEditNewItemValue('');
     },
+    onError: shownInForm,
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteVariable(projectId!, id),
-    onSuccess: () => {
+    onSuccess: (_result, id) => {
+      setExpandedId((current) => (current === id ? null : current));
       queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'variables'] });
       setDeleteTarget(null);
     },
+    onError: shownInForm,
   });
 
-  const handleCreate = (values: CreateFormValues) => {
-    const items = values.kind === 'constant'
-      ? stringsToItems([values.constantValue], values.dataType)
-      : stringsToItems(values.items, values.dataType);
-    const payload: CreateVariableData = {
-      name: values.name,
+  const handleCreate = (values: VariableFormValues) => {
+    createMutation.mutate({
+      name: values.name.trim(),
       kind: values.kind,
       dataType: values.dataType,
-      items,
-      description: values.description || undefined,
-    };
-    createMutation.mutate(payload);
+      items: toItemsPayload(values),
+    });
   };
 
-  const handleEdit = (id: string, values: EditFormValues) => {
-    const items = values.kind === 'constant'
-      ? stringsToItems([values.constantValue], values.dataType)
-      : stringsToItems(values.items, values.dataType);
-    const payload: UpdateVariableData = {
-      name: values.name,
-      kind: values.kind,
-      dataType: values.dataType,
-      items,
-      description: values.description || undefined,
-    };
-    updateMutation.mutate({ id, payload });
+  const handleEdit = (id: string, values: VariableFormValues) => {
+    updateMutation.mutate({
+      id,
+      payload: {
+        name: values.name.trim(),
+        kind: values.kind,
+        dataType: values.dataType,
+        items: toItemsPayload(values),
+      },
+    });
   };
 
-  const handleExpand = (v: Variable) => {
+  const handleCloseCreate = () => {
+    closeCreate();
+    createForm.reset();
+    createMutation.reset();
+  };
+
+  const toggleExpanded = (v: Variable) => {
+    updateMutation.reset();
     if (expandedId === v.id) {
       setExpandedId(null);
-    } else {
-      setExpandedId(v.id);
-      const isConstant = v.kind === 'constant';
-      editForm.setValues({
-        name: v.name,
-        kind: v.kind ?? 'array',
-        dataType: v.dataType,
-        description: v.description ?? '',
-        items: isConstant ? [] : itemsToStrings(v.items),
-        constantValue: isConstant && v.items.length > 0 ? String(v.items[0].value) : '',
-      });
-      setEditNewItemValue('');
+      return;
     }
+    const values: VariableFormValues = {
+      name: v.name,
+      kind: v.kind ?? 'array',
+      dataType: v.dataType,
+      items: v.items.map((item) => ({ id: randomId(), value: String(item.value) })),
+    };
+    setExpandedId(v.id);
+    editForm.setValues(values);
+    editForm.resetDirty(values);
+    editForm.clearErrors();
+  };
+
+  const handleHeaderClick = (v: Variable) => {
+    if (expandedId && editForm.isDirty()) {
+      confirmDiscardChanges(() => toggleExpanded(v));
+    } else {
+      toggleExpanded(v);
+    }
+  };
+
+  const handleOpenDelete = (v: Variable) => {
+    deleteMutation.reset();
+    setDeleteTarget(v);
   };
 
   if (error) {
     return (
-      <Alert icon={<IconAlertCircle size={18} />} color="red" title="Error loading variables">
-        {(error as Error).message}
-      </Alert>
+      <LoadErrorAlert
+        error={error}
+        fallback="Failed to load variables."
+        onRetry={() => refetch()}
+        retrying={isRefetching}
+      />
     );
   }
 
@@ -479,73 +594,28 @@ export default function VariablesPage() {
                 </Text>
               }
               expanded={expandedId === v.id}
-              onToggle={() => handleExpand(v)}
-              onDelete={() => setDeleteTarget(v)}
-              deleteAriaLabel="Delete variable"
+              onToggle={() => handleHeaderClick(v)}
+              onDelete={() => handleOpenDelete(v)}
+              rowLabel={v.name}
+              deleteAriaLabel={`Delete ${v.name}`}
               expandedContent={
-                <form
-                  onSubmit={editForm.onSubmit((values) => handleEdit(v.id, values))}
-                  onClick={(e) => e.stopPropagation()}
-                  onMouseDown={(e) => e.stopPropagation()}
-                >
-                  <Stack gap="sm" pt="sm" style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}>
-                    <TextInput
-                      label="Name"
-                      placeholder="Variable name"
-                      {...editForm.getInputProps('name')}
+                expandedId === v.id && (
+                  <div style={{ paddingTop: 12, borderTop: '1px solid var(--mantine-color-default-border)' }}>
+                    <VariableForm
+                      form={editForm}
+                      onSubmit={(values) => handleEdit(v.id, values)}
+                      isPending={updateMutation.isPending}
+                      errorMessage={
+                        updateMutation.isError
+                          ? getApiErrorMessage(updateMutation.error, 'Failed to save the variable.')
+                          : undefined
+                      }
+                      onCancel={() => toggleExpanded(v)}
+                      submitLabel="Save Changes"
+                      isCreate={false}
                     />
-                    <Box>
-                      <Text size="sm" fw={500} mb={4}>Kind</Text>
-                      <SegmentedControl
-                        fullWidth
-                        size="xs"
-                        data={KIND_OPTIONS}
-                        value={editForm.values.kind}
-                        onChange={(val) => editForm.setFieldValue('kind', val as 'constant' | 'array')}
-                      />
-                    </Box>
-                    <Select
-                      label="Data Type"
-                      data={DATA_TYPES}
-                      {...editForm.getInputProps('dataType')}
-                    />
-                    <Textarea
-                      label="Description"
-                      placeholder="Optional description"
-                      autosize
-                      minRows={2}
-                      {...editForm.getInputProps('description')}
-                    />
-                    {editForm.values.kind === 'constant' ? (
-                      <ConstantValueInput
-                        value={editForm.values.constantValue}
-                        onChange={(val) => editForm.setFieldValue('constantValue', val)}
-                        dataType={editForm.values.dataType}
-                      />
-                    ) : (
-                      <ItemsEditor
-                        items={editForm.values.items}
-                        setItems={(items) => editForm.setFieldValue('items', items)}
-                        inputValue={editNewItemValue}
-                        setInputValue={setEditNewItemValue}
-                        dataType={editForm.values.dataType}
-                      />
-                    )}
-                    <Group justify="flex-end" gap="sm">
-                      <Button variant="default" size="xs" onClick={() => setExpandedId(null)}>
-                        Cancel
-                      </Button>
-                      <Button type="submit" size="xs" loading={updateMutation.isPending}>
-                        Save Changes
-                      </Button>
-                    </Group>
-                    {updateMutation.isError && (
-                      <Alert color="red" variant="light">
-                        {(updateMutation.error as Error).message}
-                      </Alert>
-                    )}
-                  </Stack>
-                </form>
+                  </div>
+                )
               }
             />
           ))}
@@ -555,96 +625,32 @@ export default function VariablesPage() {
       {/* Create Modal */}
       <Modal
         opened={createOpened}
-        onClose={() => {
-          closeCreate();
-          createForm.reset();
-          setNewItemValue('');
-        }}
+        onClose={handleCloseCreate}
         title="Add Variable"
         size="lg"
         closeOnClickOutside={false}
       >
-        <form onSubmit={createForm.onSubmit(handleCreate)}>
-          <Stack gap="md">
-            <TextInput
-              label="Name"
-              placeholder="e.g. Vowels, Consonant Classes"
-              withAsterisk
-              autoFocus
-              {...createForm.getInputProps('name')}
-            />
-            <Box>
-              <Text size="sm" fw={500} mb={4}>Kind</Text>
-              <SegmentedControl
-                fullWidth
-                size="xs"
-                data={KIND_OPTIONS}
-                value={createForm.values.kind}
-                onChange={(val) => createForm.setFieldValue('kind', val as 'constant' | 'array')}
-              />
-            </Box>
-            <Select
-              label="Data Type"
-              data={DATA_TYPES}
-              withAsterisk
-              {...createForm.getInputProps('dataType')}
-            />
-            <Textarea
-              label="Description"
-              placeholder="Optional description"
-              autosize
-              minRows={2}
-              {...createForm.getInputProps('description')}
-            />
-            {createForm.values.kind === 'constant' ? (
-              <ConstantValueInput
-                value={createForm.values.constantValue}
-                onChange={(val) => createForm.setFieldValue('constantValue', val)}
-                dataType={createForm.values.dataType}
-              />
-            ) : (
-              <ItemsEditor
-                items={createForm.values.items}
-                setItems={(items) => createForm.setFieldValue('items', items)}
-                inputValue={newItemValue}
-                setInputValue={setNewItemValue}
-                dataType={createForm.values.dataType}
-              />
-            )}
-            {createMutation.isError && (
-              <Alert color="red" variant="light">
-                {(createMutation.error as Error).message}
-              </Alert>
-            )}
-            <Group justify="flex-end" gap="sm">
-              <Button
-                variant="default"
-                onClick={() => {
-                  closeCreate();
-                  createForm.reset();
-                  setNewItemValue('');
-                }}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" loading={createMutation.isPending}>
-                Create Variable
-              </Button>
-            </Group>
-          </Stack>
-        </form>
+        <VariableForm
+          form={createForm}
+          onSubmit={handleCreate}
+          isPending={createMutation.isPending}
+          errorMessage={
+            createMutation.isError
+              ? getApiErrorMessage(createMutation.error, 'Failed to create the variable.')
+              : undefined
+          }
+          onCancel={handleCloseCreate}
+          submitLabel="Create Variable"
+          isCreate
+        />
       </Modal>
 
-      {/* Delete Confirmation Modal */}
       <DeleteConfirmModal
         target={deleteTarget}
         onClose={() => setDeleteTarget(null)}
         entityLabel="Variable"
-        warning={
-          <Text size="sm">
-            This may affect rules and builders that reference this variable.
-          </Text>
-        }
+        projectId={projectId!}
+        warning="Deleting is refused while a rule or builder reads this variable."
         mutation={deleteMutation}
         onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
       />

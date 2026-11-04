@@ -19,7 +19,6 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   IconPlus,
   IconTrash,
-  IconAlertCircle,
   IconTransform,
   IconExternalLink,
 } from '@tabler/icons-react';
@@ -30,11 +29,15 @@ import {
   type Builder,
   type CreateBuilderData,
 } from '@/api/builders';
+import LoadErrorAlert from '@/components/LoadErrorAlert';
+import { useProjectRole } from '@/hooks/useProjectRole';
+import { getApiErrorMessage } from '@/utils/errors';
 import { formatDate } from '@/utils/format';
 import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
 import DeleteConfirmModal from '@/components/DeleteConfirmModal';
+import { queryKeys } from '@/utils/queryKeys';
 
 interface CreateFormValues {
   name: string;
@@ -44,10 +47,11 @@ export default function BuildersPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { canAdminister } = useProjectRole(projectId);
   const [createOpened, { open: openCreate, close: closeCreate }] = useDisclosure(false);
   const [deleteTarget, setDeleteTarget] = useState<Builder | null>(null);
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['projects', projectId, 'builders'],
     queryFn: () => getBuilders(projectId!),
     enabled: !!projectId,
@@ -72,29 +76,46 @@ export default function BuildersPage() {
       createForm.reset();
       navigate(`/projects/${projectId}/builders/${newBuilder.id}/editor`);
     },
+    onError: () => {},
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteBuilder(projectId!, id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'builders'] });
+      queryClient.invalidateQueries({ queryKey: queryKeys.derivativeTypes(projectId) });
       setDeleteTarget(null);
     },
+    onError: () => {},
   });
+
+  const closeDelete = () => {
+    setDeleteTarget(null);
+    deleteMutation.reset();
+  };
+
+  const closeCreateModal = () => {
+    closeCreate();
+    createForm.reset();
+    createMutation.reset();
+  };
 
   const handleCreate = (values: CreateFormValues) => {
     const payload: CreateBuilderData = {
-      name: values.name,
+      name: values.name.trim(),
       graph: { nodes: [], edges: [] },
     };
     createMutation.mutate(payload);
   };
 
-  if (error) {
+  if (error && !data) {
     return (
-      <Alert icon={<IconAlertCircle size={18} />} color="red" title="Error loading builders">
-        {(error as Error).message}
-      </Alert>
+      <LoadErrorAlert
+        error={error}
+        fallback="The builders could not be loaded."
+        onRetry={() => void refetch()}
+        retrying={isFetching}
+      />
     );
   }
 
@@ -105,9 +126,11 @@ export default function BuildersPage() {
         title="Builders"
         description="Node graphs that programmatically generate derivative values from word attributes."
         actions={
-          <Button size="sm" leftSection={<IconPlus size={16} />} onClick={openCreate}>
-            Add Builder
-          </Button>
+          canAdminister && (
+            <Button size="sm" leftSection={<IconPlus size={16} />} onClick={openCreate}>
+              Add Builder
+            </Button>
+          )
         }
       />
 
@@ -118,11 +141,11 @@ export default function BuildersPage() {
           icon={<IconTransform size={48} stroke={1} color="var(--mantine-color-dimmed)" />}
           title="No builders defined yet"
           description="Builders are node graphs that programmatically generate derivative values from word attributes."
-          action={{
-            label: 'Create your first builder',
-            icon: <IconPlus size={16} />,
-            onClick: openCreate,
-          }}
+          action={
+            canAdminister
+              ? { label: 'Create your first builder', icon: <IconPlus size={16} />, onClick: openCreate }
+              : undefined
+          }
         />
       ) : (
         <Card withBorder radius="md" p={0}>
@@ -169,16 +192,19 @@ export default function BuildersPage() {
                           <IconExternalLink size={14} />
                         </ActionIcon>
                       </Tooltip>
-                      <Tooltip label="Delete">
-                        <ActionIcon
-                          variant="subtle"
-                          size="sm"
-                          color="red"
-                          onClick={() => setDeleteTarget(builder)}
-                        >
-                          <IconTrash size={14} />
-                        </ActionIcon>
-                      </Tooltip>
+                      {canAdminister && (
+                        <Tooltip label="Delete">
+                          <ActionIcon
+                            variant="subtle"
+                            size="sm"
+                            color="red"
+                            aria-label={`Delete ${builder.name}`}
+                            onClick={() => setDeleteTarget(builder)}
+                          >
+                            <IconTrash size={14} />
+                          </ActionIcon>
+                        </Tooltip>
+                      )}
                     </Group>
                   </Table.Td>
                 </Table.Tr>
@@ -191,10 +217,7 @@ export default function BuildersPage() {
       {/* Create Modal */}
       <Modal
         opened={createOpened}
-        onClose={() => {
-          closeCreate();
-          createForm.reset();
-        }}
+        onClose={closeCreateModal}
         title="Add Builder"
         size="md"
         closeOnClickOutside={false}
@@ -213,17 +236,11 @@ export default function BuildersPage() {
             </Text>
             {createMutation.isError && (
               <Alert color="red" variant="light">
-                {(createMutation.error as Error).message}
+                {getApiErrorMessage(createMutation.error, 'The builder could not be created. Please try again.')}
               </Alert>
             )}
             <Group justify="flex-end" gap="sm">
-              <Button
-                variant="default"
-                onClick={() => {
-                  closeCreate();
-                  createForm.reset();
-                }}
-              >
+              <Button variant="default" onClick={closeCreateModal}>
                 Cancel
               </Button>
               <Button type="submit" loading={createMutation.isPending}>
@@ -234,16 +251,12 @@ export default function BuildersPage() {
         </form>
       </Modal>
 
-      {/* Delete Confirmation Modal */}
       <DeleteConfirmModal
         target={deleteTarget}
-        onClose={() => setDeleteTarget(null)}
+        onClose={closeDelete}
         entityLabel="Builder"
-        warning={
-          <Text size="sm">
-            Derivative types referencing this builder will lose their generation logic.
-          </Text>
-        }
+        projectId={projectId!}
+        warning="A builder that a derivative type still uses can't be deleted. Choose another builder on that type first."
         mutation={deleteMutation}
         onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
       />

@@ -8,6 +8,9 @@ export interface Project {
   createdAt: string;
   updatedAt: string;
   role?: string;
+  /** Only in the project list: live words, and the last change to the project or a word. */
+  wordCount?: number;
+  lastActivityAt?: string;
 }
 
 export interface ProjectMember {
@@ -31,7 +34,7 @@ export interface CreateProjectData {
 
 export interface UpdateProjectData {
   name?: string;
-  description?: string;
+  description?: string | null;
 }
 
 export interface AddMemberData {

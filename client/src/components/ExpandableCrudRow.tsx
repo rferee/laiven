@@ -56,6 +56,8 @@ interface ExpandableCrudRowProps {
   expandedContent: ReactNode;
   /** aria-label for the trash icon. Also used as the tooltip label. */
   deleteAriaLabel?: string;
+  /** Names the row for the expand button and the drag handle, e.g. the entity's name. */
+  rowLabel?: string;
 }
 
 /**
@@ -72,10 +74,9 @@ interface ExpandableCrudRowProps {
  *   internal mousedown-before-click sequence was bubbling through.
  *
  * Leading affordance:
- * - When `dragHandle` is present the grip icon serves as the left affordance
- *   and no chevron is rendered (matches the existing AttributesPage layout).
- * - Otherwise a chevron indicates the current expanded state (matches the
- *   existing VariablesPage layout).
+ * - When `dragHandle` is present the grip icon comes first.
+ * - A chevron button shows the current expanded state. Its click reaches the Card's
+ *   handler, which is what makes the row work from the keyboard.
  */
 export default function ExpandableCrudRow({
   title,
@@ -88,6 +89,7 @@ export default function ExpandableCrudRow({
   dragHandle,
   expandedContent,
   deleteAriaLabel = 'Delete',
+  rowLabel,
 }: ExpandableCrudRowProps) {
   return (
     <Card
@@ -99,7 +101,7 @@ export default function ExpandableCrudRow({
     >
       <Group justify="space-between" wrap="nowrap">
         <Group gap="xs" wrap="nowrap" style={{ flex: 1, minWidth: 0 }}>
-          {dragHandle ? (
+          {dragHandle && (
             <ActionIcon
               variant="subtle"
               size="sm"
@@ -109,15 +111,20 @@ export default function ExpandableCrudRow({
               {...dragHandle.listeners}
               style={dragHandle.style}
               onClick={(e) => e.stopPropagation()}
-              aria-label="Drag handle"
+              aria-label={rowLabel ? `Reorder ${rowLabel}` : 'Drag handle'}
             >
               <IconGripVertical size={18} />
             </ActionIcon>
-          ) : expanded ? (
-            <IconChevronDown size={16} color="var(--mantine-color-dimmed)" />
-          ) : (
-            <IconChevronRight size={16} color="var(--mantine-color-dimmed)" />
           )}
+          <ActionIcon
+            variant="subtle"
+            size="sm"
+            color="gray"
+            aria-label={`${expanded ? 'Collapse' : 'Expand'}${rowLabel ? ` ${rowLabel}` : ''}`}
+            aria-expanded={expanded}
+          >
+            {expanded ? <IconChevronDown size={16} /> : <IconChevronRight size={16} />}
+          </ActionIcon>
           <Text fw={500} truncate style={{ minWidth: 0 }}>
             {title}
           </Text>

@@ -1,11 +1,11 @@
 /* ── Laiven brand overrides ─────────────────────────────────────────
- * Sits on top of Mantine's core styles. Values here must stay in sync
- * with the createTheme() call in main.tsx.
+ * Sits on top of Mantine's core styles. Colours come from the createTheme()
+ * call in main.tsx, through the CSS variables Mantine generates from it.
  * ----------------------------------------------------------------- */
 
 body {
-  background-color: #0D1014;
-  color: #D3D3D3;
+  background-color: var(--mantine-color-dark-7);
+  color: var(--mantine-color-dark-1);
 }
 
 /* Force 0-radius everywhere Mantine uses a CSS variable */
@@ -31,11 +31,11 @@ body {
 
 /* ── Text ──────────────────────────────────────────────────────────── */
 .mantine-Title-root {
-  color: #F1F1F1;
+  color: var(--mantine-color-dark-0);
 }
 
 /* ── Buttons: 3-step grey ramp ──────────────────────��───────────────
- * Idle: #191c20 | Hover: #26282c | Active/selected: #3d4043
+ * Idle: dark-5 | Hover: dark-4 | Active/selected: dark-3
  * Applies to default, subtle, and light variants so every secondary
  * button follows the same ramp. Filled (primary) buttons are
  * untouched — they use the Mantine color system. */
@@ -45,8 +45,8 @@ body {
 .mantine-ActionIcon-root[data-variant='default'],
 .mantine-ActionIcon-root[data-variant='subtle'],
 .mantine-ActionIcon-root[data-variant='light'] {
-  background-color: #191c20;
-  border-color: #26282c;
+  background-color: var(--mantine-color-dark-5);
+  border-color: var(--mantine-color-dark-4);
 }
 .mantine-Button-root[data-variant='default']:hover,
 .mantine-Button-root[data-variant='subtle']:hover,
@@ -54,7 +54,7 @@ body {
 .mantine-ActionIcon-root[data-variant='default']:hover,
 .mantine-ActionIcon-root[data-variant='subtle']:hover,
 .mantine-ActionIcon-root[data-variant='light']:hover {
-  background-color: #26282c;
+  background-color: var(--mantine-color-dark-4);
 }
 .mantine-Button-root[data-variant='default']:active,
 .mantine-Button-root[data-variant='subtle']:active,
@@ -62,7 +62,7 @@ body {
 .mantine-ActionIcon-root[data-variant='default']:active,
 .mantine-ActionIcon-root[data-variant='subtle']:active,
 .mantine-ActionIcon-root[data-variant='light']:active {
-  background-color: #3d4043;
+  background-color: var(--mantine-color-dark-3);
 }
 
 /* ── Inputs ────────────────────────────────────────────────────────── */
@@ -70,66 +70,66 @@ body {
 .mantine-Textarea-input,
 .mantine-JsonInput-input,
 .mantine-PasswordInput-input {
-  background-color: #191c20;
-  border-color: #26282c;
+  background-color: var(--mantine-color-dark-5);
+  border-color: var(--mantine-color-dark-4);
 }
 .mantine-Input-input:focus,
 .mantine-Textarea-input:focus,
 .mantine-PasswordInput-input:focus {
-  border-color: #E89768;
+  border-color: var(--mantine-color-sunset-4);
 }
 
 /* ── AppShell chrome ──────────────────────────────────────────────── */
 .mantine-AppShell-header {
-  background-color: #0D1014;
-  border-color: #191c20;
+  background-color: var(--mantine-color-dark-7);
+  border-color: var(--mantine-color-dark-5);
 }
 .mantine-AppShell-navbar {
-  background-color: #12161c;
-  border-color: #191c20;
+  background-color: var(--mantine-color-dark-6);
+  border-color: var(--mantine-color-dark-5);
 }
 
 /* ── Cards & Paper ────────────────────────────────────────────────── */
 .mantine-Card-root,
 .mantine-Paper-root {
-  background-color: #12161c;
+  background-color: var(--mantine-color-dark-6);
 }
 
 /* ── Modal overlay & content ──────────────────────────────────────── */
 .mantine-Modal-content {
-  background-color: #12161c;
+  background-color: var(--mantine-color-dark-6);
 }
 
 /* ── Table ─────────────────────────────────────────────────────────── */
 .mantine-Table-tr[data-hover]:hover > td {
-  background-color: #191c20;
+  background-color: var(--mantine-color-dark-5);
 }
 
 /* ── Accordion ─────────────────────────────────────────────────────── */
 .mantine-Accordion-control:hover {
-  background-color: #191c20;
+  background-color: var(--mantine-color-dark-5);
 }
 
 /* ── NavLink active state ─────────────────────────────────────────── */
 .mantine-NavLink-root[data-active] {
-  background-color: #191c20;
+  background-color: var(--mantine-color-dark-5);
 }
 .mantine-NavLink-root[data-active]:hover {
-  background-color: #26282c;
+  background-color: var(--mantine-color-dark-4);
 }
 
 /* ── Menu ──────────────────────────────────────────────────────────── */
 .mantine-Menu-dropdown {
-  background-color: #12161c;
-  border-color: #191c20;
+  background-color: var(--mantine-color-dark-6);
+  border-color: var(--mantine-color-dark-5);
 }
 .mantine-Menu-item:hover {
-  background-color: #191c20;
+  background-color: var(--mantine-color-dark-5);
 }
 
 /* ── Notifications ─────────────────────────────────────────────────── */
 .mantine-Notification-root {
-  background-color: #191c20;
+  background-color: var(--mantine-color-dark-5);
   border-radius: 0 !important;
 }
 .mantine-Notification-icon {
@@ -156,10 +156,10 @@ body {
 
 /* ── Skeleton ──────────────────────────────────────────────────────── */
 .mantine-Skeleton-root::before {
-  background-color: #191c20;
+  background-color: var(--mantine-color-dark-5);
 }
 .mantine-Skeleton-root::after {
-  background-color: #26282c;
+  background-color: var(--mantine-color-dark-4);
 }
 
 /* ── Badge: kill the pill shape ───────────────────────────────────── */

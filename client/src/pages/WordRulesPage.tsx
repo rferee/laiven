@@ -1,33 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   Button,
-  Group,
   Stack,
   Text,
-  Card,
-  Alert,
-  Tooltip,
-  ActionIcon,
-  Switch,
-  Badge,
-  Box,
-  Anchor,
-  Modal,
-  TextInput,
-  Textarea,
 } from '@mantine/core';
-import { useForm } from '@mantine/form';
 import { useDisclosure } from '@mantine/hooks';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import {
-  IconPlus,
-  IconTrash,
-  IconAlertCircle,
-  IconAbc,
-  IconExternalLink,
-  IconGripVertical,
-} from '@tabler/icons-react';
+import { IconPlus, IconAbc } from '@tabler/icons-react';
 import {
   getWordRules,
   createWordRule,
@@ -36,28 +16,35 @@ import {
   reorderWordRules,
   type WordRuleLink,
 } from '@/api/word-rules';
-import { createRule, type CreateRuleData } from '@/api/rules';
+import { createAndLinkRule, type CreateRuleData, type Rule } from '@/api/rules';
+import LoadErrorAlert from '@/components/LoadErrorAlert';
+import RuleLinkRow from '@/components/RuleLinkRow';
+import { CreateRuleModal, UnlinkRuleModal } from '@/components/RuleLinkModals';
 import RulePickerModal from '@/components/RulePickerModal';
 import SortableList from '@/components/SortableList';
 import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
+import { useOptimisticMutation } from '@/hooks/useOptimisticMutation';
+import { useProjectRole } from '@/hooks/useProjectRole';
 
-interface CreateFormValues {
-  name: string;
-  description: string;
-}
+type WordRulesData = { items: WordRuleLink[] };
 
 export default function WordRulesPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { canAdminister } = useProjectRole(projectId);
   const [pickerOpened, { open: openPicker, close: closePicker }] = useDisclosure(false);
   const [createOpened, { open: openCreate, close: closeCreate }] = useDisclosure(false);
   const [unlinkTarget, setUnlinkTarget] = useState<WordRuleLink | null>(null);
+  const leftoverRule = useRef<Rule | null>(null);
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['projects', projectId, 'word-rules'],
+  const wordRulesKey = ['projects', projectId, 'word-rules'];
+  const rulesKey = ['projects', projectId, 'rules'];
+
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
+    queryKey: wordRulesKey,
     queryFn: () => getWordRules(projectId!),
     enabled: !!projectId,
   });
@@ -67,138 +54,82 @@ export default function WordRulesPage() {
     return [...items].sort((a, b) => a.displayOrder - b.displayOrder);
   }, [data]);
 
+  const invalidateLinks = () => {
+    queryClient.invalidateQueries({ queryKey: wordRulesKey });
+    queryClient.invalidateQueries({ queryKey: rulesKey });
+  };
+
+  // The picker shows a failure itself, and stays open.
   const linkMutation = useMutation({
     mutationFn: (ruleId: string) => createWordRule(projectId!, { ruleId }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'word-rules'] });
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
-    },
+    onSuccess: invalidateLinks,
+    onError: () => {},
   });
 
-  const patchMutation = useMutation({
-    mutationFn: ({ linkId, required }: { linkId: string; required: boolean }) =>
-      updateWordRule(projectId!, linkId, { required }),
-    onMutate: async ({ linkId, required }) => {
-      await queryClient.cancelQueries({ queryKey: ['projects', projectId, 'word-rules'] });
-      const previous = queryClient.getQueryData<{ items: WordRuleLink[] }>([
-        'projects',
-        projectId,
-        'word-rules',
-      ]);
-      if (previous) {
-        queryClient.setQueryData<{ items: WordRuleLink[] }>(
-          ['projects', projectId, 'word-rules'],
-          {
-            items: previous.items.map((l) =>
-              l.id === linkId ? { ...l, required } : l,
-            ),
-          },
-        );
-      }
-      return { previous };
-    },
-    onError: (_err, _vars, ctx) => {
-      if (ctx?.previous) {
-        queryClient.setQueryData(['projects', projectId, 'word-rules'], ctx.previous);
-      }
-    },
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'word-rules'] });
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
-    },
+  const patchMutation = useOptimisticMutation<WordRulesData, { linkId: string; required: boolean }>({
+    queryKey: wordRulesKey,
+    mutationFn: ({ linkId, required }) => updateWordRule(projectId!, linkId, { required }),
+    apply: (current, { linkId, required }) => ({
+      items: current.items.map((l) => (l.id === linkId ? { ...l, required } : l)),
+    }),
+    errorMessage: 'The rule could not be changed.',
+    alsoInvalidate: [rulesKey],
   });
 
   const deleteMutation = useMutation({
     mutationFn: (linkId: string) => deleteWordRule(projectId!, linkId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'word-rules'] });
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
+      invalidateLinks();
       setUnlinkTarget(null);
     },
+    onError: () => {},
   });
 
-  const reorderMutation = useMutation({
-    mutationFn: (linkIds: string[]) => reorderWordRules(projectId!, linkIds),
-    onMutate: async (linkIds) => {
-      await queryClient.cancelQueries({ queryKey: ['projects', projectId, 'word-rules'] });
-      const previous = queryClient.getQueryData<{ items: WordRuleLink[] }>([
-        'projects',
-        projectId,
-        'word-rules',
-      ]);
-      if (previous) {
-        const map = new Map(previous.items.map((l) => [l.id, l]));
-        const reordered: WordRuleLink[] = linkIds
-          .map((id, i) => {
-            const item = map.get(id);
-            return item ? { ...item, displayOrder: i } : null;
-          })
-          .filter((l): l is WordRuleLink => l !== null);
-        queryClient.setQueryData<{ items: WordRuleLink[] }>(
-          ['projects', projectId, 'word-rules'],
-          { items: reordered },
-        );
-      }
-      return { previous };
+  const reorderMutation = useOptimisticMutation<WordRulesData, string[]>({
+    queryKey: wordRulesKey,
+    mutationFn: (linkIds) => reorderWordRules(projectId!, linkIds),
+    apply: (current, linkIds) => {
+      const map = new Map(current.items.map((l) => [l.id, l]));
+      return {
+        items: linkIds.flatMap((id, i) => {
+          const item = map.get(id);
+          return item ? [{ ...item, displayOrder: i }] : [];
+        }),
+      };
     },
-    onError: (_err, _vars, ctx) => {
-      if (ctx?.previous) {
-        queryClient.setQueryData(['projects', projectId, 'word-rules'], ctx.previous);
-      }
-    },
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'word-rules'] });
-    },
-  });
-
-  const createForm = useForm<CreateFormValues>({
-    initialValues: { name: '', description: '' },
-    validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-    },
+    errorMessage: 'The new order could not be saved.',
+    alsoInvalidate: [rulesKey],
   });
 
   const createAndLinkMutation = useMutation({
-    mutationFn: async (payload: CreateRuleData) => {
-      const created = await createRule(projectId!, payload);
-      await createWordRule(projectId!, { ruleId: created.id });
-      return created;
-    },
+    mutationFn: (payload: CreateRuleData) =>
+      createAndLinkRule(projectId!, payload, (ruleId) => createWordRule(projectId!, { ruleId }), leftoverRule),
     onSuccess: (created) => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'word-rules'] });
       closeCreate();
-      createForm.reset();
       navigate(`/projects/${projectId}/rules/${created.id}/editor`);
     },
+    onError: () => {},
+    onSettled: invalidateLinks,
   });
 
-  const handleReorder = (newIds: string[]) => {
-    reorderMutation.mutate(newIds);
+  const closeUnlink = () => {
+    setUnlinkTarget(null);
+    deleteMutation.reset();
   };
 
-  const handlePick = (ruleId: string) => {
-    linkMutation.mutate(ruleId);
+  const closeCreateModal = () => {
+    closeCreate();
+    createAndLinkMutation.reset();
   };
 
-  const handleOpenCreate = () => {
-    createForm.reset();
-    openCreate();
-  };
-
-  const handleCreate = (values: CreateFormValues) => {
-    createAndLinkMutation.mutate({
-      name: values.name.trim(),
-      description: values.description.trim() || null,
-      graph: { nodes: [], edges: [] },
-    });
-  };
-
-  if (error) {
+  if (error && !data) {
     return (
-      <Alert icon={<IconAlertCircle size={18} />} color="red" title="Error loading word rules">
-        {(error as Error).message}
-      </Alert>
+      <LoadErrorAlert
+        error={error}
+        fallback="The word rules could not be loaded."
+        onRetry={() => void refetch()}
+        retrying={isFetching}
+      />
     );
   }
 
@@ -211,9 +142,11 @@ export default function WordRulesPage() {
         title="Word Rules"
         description="Rules that validate every word in this project."
         actions={
-          <Button leftSection={<IconPlus size={16} />} onClick={openPicker}>
-            Add word rule
-          </Button>
+          canAdminister && (
+            <Button leftSection={<IconPlus size={16} />} onClick={openPicker}>
+              Add word rule
+            </Button>
+          )
         }
       />
 
@@ -224,118 +157,34 @@ export default function WordRulesPage() {
           icon={<IconAbc size={48} stroke={1} color="var(--mantine-color-dimmed)" />}
           title="No word rules configured"
           description="Add rules from the library to validate every word in this project."
-          action={{
-            label: 'Add a word rule',
-            icon: <IconPlus size={16} />,
-            onClick: openPicker,
-          }}
+          action={
+            canAdminister
+              ? { label: 'Add a word rule', icon: <IconPlus size={16} />, onClick: openPicker }
+              : undefined
+          }
         />
       ) : (
         <Stack gap={6}>
           <SortableList
             items={links}
-            onReorder={handleReorder}
+            onReorder={(newIds) => reorderMutation.mutate(newIds)}
             renderItem={(link, isDragging, dragHandle) => (
-              <Card
-                withBorder
-                radius="md"
-                p="xs"
-                style={{
-                  backgroundColor: isDragging
-                    ? 'var(--mantine-color-body)'
-                    : undefined,
+              <RuleLinkRow
+                name={link.ruleName}
+                enabled={link.ruleEnabled}
+                description={link.ruleDescription}
+                required={link.required}
+                requiredTooltip={{
+                  on: 'Required - failure blocks save',
+                  off: 'Optional - failure shown as warning',
                 }}
-              >
-                <Group justify="space-between" wrap="nowrap" gap="sm">
-                  <Group gap="xs" wrap="nowrap" style={{ flex: 1, minWidth: 0 }}>
-                    <ActionIcon
-                      variant="subtle"
-                      color="gray"
-                      size="sm"
-                      ref={dragHandle.ref}
-                      {...dragHandle.attributes}
-                      {...dragHandle.listeners}
-                      style={dragHandle.style}
-                      aria-label="Drag to reorder"
-                    >
-                      <IconGripVertical size={16} />
-                    </ActionIcon>
-                    <Anchor
-                      size="sm"
-                      fw={500}
-                      onClick={() =>
-                        navigate(`/projects/${projectId}/rules/${link.ruleId}/editor`)
-                      }
-                      style={{ minWidth: 0, flexShrink: 1 }}
-                    >
-                      <Text span truncate>
-                        {link.ruleName}
-                      </Text>
-                    </Anchor>
-                    {!link.ruleEnabled && (
-                      <Badge size="xs" variant="light" color="gray">
-                        Disabled
-                      </Badge>
-                    )}
-                    {link.ruleDescription && (
-                      <Text
-                        size="xs"
-                        c="dimmed"
-                        truncate
-                        style={{ minWidth: 0, flex: 1 }}
-                      >
-                        {link.ruleDescription}
-                      </Text>
-                    )}
-                  </Group>
-                  <Group gap="xs" wrap="nowrap">
-                    <Tooltip
-                      label={
-                        link.required
-                          ? 'Required - failure blocks save'
-                          : 'Optional - failure shown as warning'
-                      }
-                    >
-                      <Box>
-                        <Switch
-                          label="Required"
-                          labelPosition="left"
-                          size="xs"
-                          checked={link.required}
-                          onChange={(e) =>
-                            patchMutation.mutate({
-                              linkId: link.id,
-                              required: e.currentTarget.checked,
-                            })
-                          }
-                        />
-                      </Box>
-                    </Tooltip>
-                    <Tooltip label="Open in editor">
-                      <ActionIcon
-                        variant="subtle"
-                        size="sm"
-                        color="blue"
-                        onClick={() =>
-                          navigate(`/projects/${projectId}/rules/${link.ruleId}/editor`)
-                        }
-                      >
-                        <IconExternalLink size={14} />
-                      </ActionIcon>
-                    </Tooltip>
-                    <Tooltip label="Unlink rule">
-                      <ActionIcon
-                        variant="subtle"
-                        size="sm"
-                        color="red"
-                        onClick={() => setUnlinkTarget(link)}
-                      >
-                        <IconTrash size={14} />
-                      </ActionIcon>
-                    </Tooltip>
-                  </Group>
-                </Group>
-              </Card>
+                isDragging={isDragging}
+                dragHandle={dragHandle}
+                canEdit={canAdminister}
+                onRequiredChange={(required) => patchMutation.mutate({ linkId: link.id, required })}
+                onOpen={() => navigate(`/projects/${projectId}/rules/${link.ruleId}/editor`)}
+                onUnlink={() => setUnlinkTarget(link)}
+              />
             )}
           />
         </Stack>
@@ -344,101 +193,38 @@ export default function WordRulesPage() {
       <RulePickerModal
         opened={pickerOpened}
         onClose={closePicker}
-        onPick={handlePick}
-        onCreateNew={handleOpenCreate}
+        onPick={(ruleId) => linkMutation.mutateAsync(ruleId)}
+        onCreateNew={openCreate}
         excludeRuleIds={excludeRuleIds}
         title="Add word rule"
       />
 
-      {/* Inline create modal */}
-      <Modal
+      <CreateRuleModal
         opened={createOpened}
-        onClose={() => {
-          closeCreate();
-          createForm.reset();
-        }}
+        onClose={closeCreateModal}
+        onSubmit={(values) =>
+          createAndLinkMutation.mutate({ ...values, graph: { nodes: [], edges: [] } })
+        }
         title="Create and link rule"
-        size="md"
-      >
-        <form onSubmit={createForm.onSubmit(handleCreate)}>
-          <Stack gap="md">
-            <TextInput
-              label="Name"
-              placeholder="e.g. Vowel Harmony Check"
-              withAsterisk
-              autoFocus
-              {...createForm.getInputProps('name')}
-            />
-            <Textarea
-              label="Description"
-              placeholder="Optional description"
-              autosize
-              minRows={2}
-              {...createForm.getInputProps('description')}
-            />
-            <Text size="xs" c="dimmed">
-              The new rule will be added to the library and linked as a word rule.
-              You will be taken to the editor next.
-            </Text>
-            {createAndLinkMutation.isError && (
-              <Alert color="red" variant="light">
-                {(createAndLinkMutation.error as Error).message}
-              </Alert>
-            )}
-            <Group justify="flex-end" gap="sm">
-              <Button
-                variant="default"
-                onClick={() => {
-                  closeCreate();
-                  createForm.reset();
-                }}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" loading={createAndLinkMutation.isPending}>
-                Create & open editor
-              </Button>
-            </Group>
-          </Stack>
-        </form>
-      </Modal>
+        hint="The new rule is linked as a word rule but starts disabled, so it can't block any word save. Finish its graph in the editor, then enable it."
+        loading={createAndLinkMutation.isPending}
+        error={createAndLinkMutation.error}
+      />
 
-      {/* Unlink confirmation */}
-      <Modal
+      <UnlinkRuleModal
         opened={!!unlinkTarget}
-        onClose={() => setUnlinkTarget(null)}
+        onClose={closeUnlink}
+        onConfirm={() => unlinkTarget && deleteMutation.mutate(unlinkTarget.id)}
         title="Unlink rule"
-        size="sm"
+        loading={deleteMutation.isPending}
+        error={deleteMutation.error}
       >
-        <Stack gap="md">
-          <Text>
-            Remove{' '}
-            <Text span fw={600}>
-              {unlinkTarget?.ruleName}
-            </Text>{' '}
-            from word rules? The rule itself will remain in the library.
-          </Text>
-          {deleteMutation.isError && (
-            <Alert color="red" variant="light">
-              {(deleteMutation.error as Error).message}
-            </Alert>
-          )}
-          <Group justify="flex-end" gap="sm">
-            <Button variant="default" onClick={() => setUnlinkTarget(null)}>
-              Cancel
-            </Button>
-            <Button
-              color="red"
-              loading={deleteMutation.isPending}
-              onClick={() =>
-                unlinkTarget && deleteMutation.mutate(unlinkTarget.id)
-              }
-            >
-              Unlink
-            </Button>
-          </Group>
-        </Stack>
-      </Modal>
+        Remove{' '}
+        <Text span fw={600}>
+          {unlinkTarget?.ruleName}
+        </Text>{' '}
+        from word rules? The rule itself will remain in the library.
+      </UnlinkRuleModal>
     </Stack>
   );
 }

@@ -17,8 +17,10 @@ import {
   ActionIcon,
   Alert,
   Skeleton,
+  Loader,
 } from '@mantine/core';
 import { useForm } from '@mantine/form';
+import { useDebouncedValue } from '@mantine/hooks';
 import { modals } from '@mantine/modals';
 import { notifications } from '@mantine/notifications';
 import {
@@ -33,103 +35,119 @@ import {
   updateProject,
   deleteProject,
   getProjectMembers,
+  searchMemberCandidates,
   addProjectMember,
   updateMemberRole,
   removeMember,
-  type UpdateProjectData,
+  type MemberCandidate,
+  type Project,
   type ProjectMember,
 } from '@/api/projects';
-import { getUsers, type UserRecord } from '@/api/users';
+import LoadErrorAlert from '@/components/LoadErrorAlert';
 import { useAuth } from '@/hooks/useAuth';
 import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
+import { getApiErrorMessage, getApiErrorStatus } from '@/utils/errors';
+import { PROJECT_ROLE_OPTIONS, projectRoleColor, projectRoleLabel } from '@/utils/roles';
+import { requiredText } from '@/utils/validation';
 
-const ROLE_OPTIONS = [
-  { value: 'project_admin', label: 'Project Admin' },
-  { value: 'editor', label: 'Editor' },
-  { value: 'viewer', label: 'Viewer' },
-];
+const MIN_CANDIDATE_SEARCH_LENGTH = 2;
 
-function roleBadgeColor(role: string) {
-  switch (role) {
-    case 'project_admin':
-      return 'indigo';
-    case 'editor':
-      return 'teal';
-    case 'viewer':
-      return 'gray';
-    default:
-      return 'gray';
-  }
+function showError(err: unknown, fallback: string) {
+  // A 401 has already opened the sign-in dialog.
+  if (getApiErrorStatus(err) === 401) return;
+  notifications.show({
+    title: 'Error',
+    message: getApiErrorMessage(err, fallback),
+    color: 'red',
+  });
 }
 
-function roleLabel(role: string) {
-  switch (role) {
-    case 'project_admin':
-      return 'Admin';
-    case 'editor':
-      return 'Editor';
-    case 'viewer':
-      return 'Viewer';
-    default:
-      return role;
-  }
-}
-
-export default function ProjectSettingsPage() {
-  const { projectId } = useParams<{ projectId: string }>();
-  const navigate = useNavigate();
+// Keyed by project in the page, so it starts from that project. A refetch updates the
+// fields only while they hold no unsaved edit.
+function ProjectGeneralForm({ project, canManage }: { project: Project; canManage: boolean }) {
   const queryClient = useQueryClient();
-  const { user } = useAuth();
-  const [addMemberOpen, setAddMemberOpen] = useState(false);
+  const name = project.name;
+  const description = project.description ?? '';
 
-  // Fetch project details
-  const {
-    data: project,
-    isLoading: projectLoading,
-  } = useQuery({
-    queryKey: ['project', projectId],
-    queryFn: () => getProject(projectId!),
-    enabled: !!projectId,
+  const form = useForm({
+    initialValues: { name, description },
+    validate: { name: requiredText('Project name') },
   });
 
-  // Fetch members
-  const { data: membersData, isLoading: membersLoading } = useQuery({
-    queryKey: ['project', projectId, 'members'],
-    queryFn: () => getProjectMembers(projectId!),
-    enabled: !!projectId,
-  });
-
-  // Fetch users for "add member" modal
-  const { data: usersData } = useQuery({
-    queryKey: ['users'],
-    queryFn: getUsers,
-    enabled: addMemberOpen,
-  });
-
-  // Project update form
-  const projectForm = useForm<UpdateProjectData>({
-    initialValues: {
-      name: project?.name ?? '',
-      description: project?.description ?? '',
-    },
-  });
-
-  // Sync form when project loads. Must live in an effect — calling
-  // `setValues` during render would trigger a setState-in-render warning
-  // and risks an infinite render loop.
   useEffect(() => {
-    if (project) {
-      projectForm.setValues({
-        name: project.name,
-        description: project.description ?? '',
-      });
+    if (!form.isDirty()) {
+      form.setValues({ name, description });
+      form.resetDirty({ name, description });
     }
+    // Only a change on the server should touch the fields.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project?.id]);
+  }, [name, description]);
 
-  // Add member form
-  const addMemberForm = useForm({
+  const updateMutation = useMutation({
+    mutationFn: (values: { name: string; description: string }) =>
+      updateProject(project.id, {
+        name: values.name.trim(),
+        // The same as creating a project with no description.
+        description: values.description.trim() || null,
+      }),
+    onSuccess: (updated) => {
+      const saved = { name: updated.name, description: updated.description ?? '' };
+      form.setValues(saved);
+      form.resetDirty(saved);
+      queryClient.invalidateQueries({ queryKey: ['project', project.id] });
+      queryClient.invalidateQueries({ queryKey: ['projects'] });
+      notifications.show({
+        title: 'Saved',
+        message: `Project "${updated.name}" updated.`,
+        color: 'green',
+        icon: <IconCheck size={16} />,
+      });
+    },
+    onError: (err) => showError(err, 'Failed to update project.'),
+  });
+
+  return (
+    <form onSubmit={form.onSubmit((values) => updateMutation.mutate(values))} noValidate>
+      <Stack gap="md">
+        <TextInput
+          label="Project Name"
+          placeholder="Project name"
+          withAsterisk={canManage}
+          readOnly={!canManage}
+          {...form.getInputProps('name')}
+        />
+        <Textarea
+          label="Description"
+          placeholder={canManage ? 'A brief description of your language' : undefined}
+          minRows={3}
+          readOnly={!canManage}
+          {...form.getInputProps('description')}
+        />
+        {canManage ? (
+          <Group justify="flex-end">
+            <Button type="submit" loading={updateMutation.isPending}>
+              Save Changes
+            </Button>
+          </Group>
+        ) : (
+          <Text size="xs" c="dimmed">
+            Only project admins can change these settings.
+          </Text>
+        )}
+      </Stack>
+    </form>
+  );
+}
+
+// Mounted only while open, so each opening starts empty.
+function AddMemberModal({ projectId, onClose }: { projectId: string; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const [search, setSearch] = useState('');
+  const [debouncedSearch] = useDebouncedValue(search.trim(), 250);
+  const [selected, setSelected] = useState<MemberCandidate | null>(null);
+
+  const form = useForm({
     initialValues: {
       userId: '',
       role: 'editor' as ProjectMember['role'],
@@ -139,70 +157,184 @@ export default function ProjectSettingsPage() {
     },
   });
 
-  // Mutations
-  const updateMutation = useMutation({
-    mutationFn: (values: UpdateProjectData) => updateProject(projectId!, values),
-    onSuccess: (updated) => {
-      queryClient.invalidateQueries({ queryKey: ['project', projectId] });
-      queryClient.invalidateQueries({ queryKey: ['projects'] });
-      notifications.show({
-        title: 'Saved',
-        message: `Project "${updated.name}" updated.`,
-        color: 'green',
-        icon: <IconCheck size={16} />,
-      });
-    },
-    onError: () => {
-      notifications.show({
-        title: 'Error',
-        message: 'Failed to update project.',
-        color: 'red',
-      });
-    },
+  const candidateLabel = (c: MemberCandidate) => `${c.displayName} (${c.email})`;
+  // Choosing an option puts its label in the search box, which isn't a new search.
+  const isSearching =
+    debouncedSearch.length >= MIN_CANDIDATE_SEARCH_LENGTH &&
+    debouncedSearch !== (selected && candidateLabel(selected));
+
+  const candidatesQuery = useQuery({
+    queryKey: ['project', projectId, 'member-candidates', debouncedSearch],
+    queryFn: () => searchMemberCandidates(projectId, debouncedSearch),
+    enabled: isSearching,
   });
 
-  const deleteMutation = useMutation({
-    mutationFn: () => deleteProject(projectId!),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects'] });
-      notifications.show({
-        title: 'Project deleted',
-        message: 'The project has been permanently deleted.',
-        color: 'orange',
-      });
-      navigate('/');
-    },
-    onError: () => {
-      notifications.show({
-        title: 'Error',
-        message: 'Failed to delete project.',
-        color: 'red',
-      });
-    },
-  });
+  const results = isSearching ? (candidatesQuery.data?.items ?? []) : [];
+  // The chosen user stays an option, or the Select couldn't show its label.
+  const options = [...(selected ? [selected] : []), ...results.filter((c) => c.id !== selected?.id)];
+
+  let nothingFound = `Type at least ${MIN_CANDIDATE_SEARCH_LENGTH} characters of a name or email`;
+  if (candidatesQuery.isError && isSearching) {
+    nothingFound = getApiErrorMessage(candidatesQuery.error, 'Could not search for users.');
+  } else if (candidatesQuery.isFetching && isSearching) {
+    nothingFound = 'Searching...';
+  } else if (isSearching) {
+    nothingFound = 'No matching users who are not already members';
+  }
 
   const addMemberMutation = useMutation({
     mutationFn: (values: { userId: string; role: ProjectMember['role'] }) =>
-      addProjectMember(projectId!, values),
+      addProjectMember(projectId, values),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['project', projectId, 'members'] });
-      setAddMemberOpen(false);
-      addMemberForm.reset();
+      queryClient.removeQueries({ queryKey: ['project', projectId, 'member-candidates'] });
+      onClose();
       notifications.show({
         title: 'Member added',
         message: 'The user has been added to the project.',
         color: 'green',
       });
     },
-    onError: () => {
-      notifications.show({
-        title: 'Error',
-        message: 'Failed to add member.',
-        color: 'red',
-      });
-    },
+    onError: (err) => showError(err, 'Failed to add member.'),
   });
 
+  return (
+    <Modal opened onClose={onClose} title="Add Member" centered closeOnClickOutside={false}>
+      <form onSubmit={form.onSubmit((values) => addMemberMutation.mutate(values))} noValidate>
+        <Stack gap="md">
+          <Select
+            label="User"
+            placeholder="Search by name or email"
+            withAsterisk
+            searchable
+            data-autofocus
+            data={options.map((c) => ({ value: c.id, label: candidateLabel(c) }))}
+            // The server already filtered: the search also matches emails, and a label may differ.
+            filter={({ options: all }) => all}
+            searchValue={search}
+            onSearchChange={setSearch}
+            nothingFoundMessage={nothingFound}
+            rightSection={candidatesQuery.isFetching && isSearching ? <Loader size="xs" /> : undefined}
+            value={form.values.userId || null}
+            error={form.errors.userId}
+            onChange={(value) => {
+              setSelected(options.find((c) => c.id === value) ?? null);
+              form.setFieldValue('userId', value ?? '');
+            }}
+          />
+          <Select
+            label="Role"
+            data={PROJECT_ROLE_OPTIONS}
+            allowDeselect={false}
+            withAsterisk
+            {...form.getInputProps('role')}
+          />
+          <Group justify="flex-end">
+            <Button variant="default" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" loading={addMemberMutation.isPending}>
+              Add
+            </Button>
+          </Group>
+        </Stack>
+      </form>
+    </Modal>
+  );
+}
+
+// Mounted only while open, so the typed name never carries over.
+function DeleteProjectModal({ project, onClose }: { project: Project; onClose: () => void }) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [typedName, setTypedName] = useState('');
+
+  const deleteMutation = useMutation({
+    mutationFn: () => deleteProject(project.id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['projects'] });
+      notifications.show({
+        title: 'Project deleted',
+        message: `"${project.name}" has been deleted.`,
+        color: 'orange',
+      });
+      navigate('/');
+    },
+    onError: (err) => showError(err, 'Failed to delete project.'),
+  });
+
+  return (
+    <Modal opened onClose={onClose} title="Delete project" centered closeOnClickOutside={false}>
+      <Stack gap="md">
+        <Alert color="red" variant="light" icon={<IconAlertTriangle size={16} />}>
+          <strong>{project.name}</strong> will disappear for everyone, with all its words,
+          configuration, rules, builders and version history. Laiven has no way to restore it.
+        </Alert>
+        <TextInput
+          label="Type the project name to confirm"
+          placeholder={project.name}
+          autoComplete="off"
+          data-autofocus
+          value={typedName}
+          onChange={(event) => setTypedName(event.currentTarget.value)}
+        />
+        <Group justify="flex-end">
+          <Button variant="default" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            color="red"
+            disabled={typedName !== project.name}
+            loading={deleteMutation.isPending}
+            onClick={() => deleteMutation.mutate()}
+          >
+            Delete project
+          </Button>
+        </Group>
+      </Stack>
+    </Modal>
+  );
+}
+
+export default function ProjectSettingsPage() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const [addMemberOpen, setAddMemberOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+
+  // Fetch project details
+  const {
+    data: project,
+    isLoading: projectLoading,
+    error: projectError,
+    refetch: refetchProject,
+    isFetching: projectFetching,
+  } = useQuery({
+    queryKey: ['project', projectId],
+    queryFn: () => getProject(projectId!),
+    enabled: !!projectId,
+  });
+
+  // Fetch members
+  const {
+    data: membersData,
+    isLoading: membersLoading,
+    error: membersError,
+    refetch: refetchMembers,
+    isFetching: membersFetching,
+  } = useQuery({
+    queryKey: ['project', projectId, 'members'],
+    queryFn: () => getProjectMembers(projectId!),
+    enabled: !!projectId,
+  });
+
+  const members = membersData?.items ?? [];
+  const isInstanceAdmin = user?.role === 'instance_admin';
+  // Instance admins may not be members at all.
+  const canManage = isInstanceAdmin || project?.role === 'project_admin';
+
+  // Mutations
   const updateRoleMutation = useMutation({
     mutationFn: ({ userId, role }: { userId: string; role: ProjectMember['role'] }) =>
       updateMemberRole(projectId!, userId, role),
@@ -214,6 +346,7 @@ export default function ProjectSettingsPage() {
         color: 'green',
       });
     },
+    onError: (err) => showError(err, 'Failed to change the role. The member keeps their current role.'),
   });
 
   const removeMemberMutation = useMutation({
@@ -226,45 +359,10 @@ export default function ProjectSettingsPage() {
         color: 'orange',
       });
     },
+    onError: (err) => showError(err, 'Failed to remove the member. They still have access.'),
   });
 
-  const handleDeleteProject = () => {
-    modals.openConfirmModal({
-      title: 'Delete project',
-      children: (
-        <Stack gap="sm" mt="sm">
-          <Text size="sm">
-            Are you sure you want to delete <strong>{project?.name}</strong>?
-          </Text>
-          <Alert color="red" variant="light" icon={<IconAlertTriangle size={16} />}>
-            This action cannot be undone. All words, configuration, rules, builders,
-            and version history will be permanently deleted.
-          </Alert>
-        </Stack>
-      ),
-      labels: { confirm: 'Delete permanently', cancel: 'Cancel' },
-      confirmProps: { color: 'red' },
-      onConfirm: () => {
-        modals.openConfirmModal({
-          title: 'Final confirmation',
-          children: (
-            <Stack gap="sm" mt="sm">
-              <Text size="sm">
-                This is your last chance. Deleting <strong>{project?.name}</strong> is
-                irreversible.
-              </Text>
-              <Alert color="red" variant="light" icon={<IconAlertTriangle size={16} />}>
-                All data will be permanently removed.
-              </Alert>
-            </Stack>
-          ),
-          labels: { confirm: 'Yes, delete', cancel: 'Go back' },
-          confirmProps: { color: 'red' },
-          onConfirm: () => deleteMutation.mutate(),
-        });
-      },
-    });
-  };
+  const membersBusy = updateRoleMutation.isPending || removeMemberMutation.isPending;
 
   const handleRemoveMember = (member: ProjectMember) => {
     modals.openConfirmModal({
@@ -280,22 +378,20 @@ export default function ProjectSettingsPage() {
         </Stack>
       ),
       labels: { confirm: 'Remove', cancel: 'Cancel' },
-      confirmProps: { color: 'red', loading: removeMemberMutation.isPending },
+      confirmProps: { color: 'red' },
       onConfirm: () => removeMemberMutation.mutate(member.userId),
     });
   };
-
-  const members = membersData?.items ?? [];
-  const allUsers = usersData?.items ?? [];
-  const existingMemberIds = new Set(members.map((m) => m.userId));
-  const availableUsers = allUsers.filter((u: UserRecord) => !existingMemberIds.has(u.id));
-  const isAdmin = user?.role === 'instance_admin';
 
   const header = (
     <PageHeader
       icon={<IconSettings size={28} stroke={1.5} />}
       title="Project Settings"
-      description="Manage project details, collaborators, and destructive actions."
+      description={
+        project && !canManage
+          ? 'See project details and who works on this project.'
+          : 'Manage project details, collaborators, and destructive actions.'
+      }
     />
   );
 
@@ -315,11 +411,12 @@ export default function ProjectSettingsPage() {
     return (
       <Stack gap="lg">
         {header}
-        <Card withBorder radius="md" padding="md">
-          <Text c="dimmed" ta="center" py="lg">
-            Project not found.
-          </Text>
-        </Card>
+        <LoadErrorAlert
+          error={projectError}
+          fallback="Failed to load this project."
+          onRetry={() => refetchProject()}
+          retrying={projectFetching}
+        />
       </Stack>
     );
   }
@@ -332,29 +429,7 @@ export default function ProjectSettingsPage() {
       <Card withBorder radius="md" padding="md">
         <Stack gap="md">
           <Title order={4}>General</Title>
-          <form
-            onSubmit={projectForm.onSubmit((values) => updateMutation.mutate(values))}
-          >
-            <Stack gap="md">
-              <TextInput
-                label="Project Name"
-                placeholder="Project name"
-                required
-                {...projectForm.getInputProps('name')}
-              />
-              <Textarea
-                label="Description"
-                placeholder="A brief description of your language"
-                minRows={3}
-                {...projectForm.getInputProps('description')}
-              />
-              <Group justify="flex-end">
-                <Button type="submit" loading={updateMutation.isPending}>
-                  Save Changes
-                </Button>
-              </Group>
-            </Stack>
-          </form>
+          <ProjectGeneralForm key={project.id} project={project} canManage={canManage} />
         </Stack>
       </Card>
 
@@ -363,21 +438,32 @@ export default function ProjectSettingsPage() {
         <Stack gap="md">
           <Group justify="space-between">
             <Title order={4}>Members</Title>
-            <Button
-              size="xs"
-              variant="light"
-              leftSection={<IconUserPlus size={14} />}
-              onClick={() => setAddMemberOpen(true)}
-            >
-              Add Member
-            </Button>
+            {canManage && (
+              <Button
+                size="xs"
+                variant="light"
+                leftSection={<IconUserPlus size={14} />}
+                onClick={() => setAddMemberOpen(true)}
+              >
+                Add Member
+              </Button>
+            )}
           </Group>
 
           {membersLoading ? (
             <SkeletonList height={44} />
+          ) : membersError && !membersData ? (
+            <LoadErrorAlert
+              error={membersError}
+              fallback="Failed to load members."
+              onRetry={() => refetchMembers()}
+              retrying={membersFetching}
+            />
           ) : members.length === 0 ? (
             <Text c="dimmed" size="sm" ta="center" py="md">
-              No members yet. Add someone to collaborate on this project.
+              {canManage
+                ? 'No members yet. Add someone to collaborate on this project.'
+                : 'No members yet.'}
             </Text>
           ) : (
             <Table highlightOnHover>
@@ -386,7 +472,7 @@ export default function ProjectSettingsPage() {
                   <Table.Th>User</Table.Th>
                   <Table.Th>Email</Table.Th>
                   <Table.Th>Role</Table.Th>
-                  <Table.Th w={80}>Actions</Table.Th>
+                  {canManage && <Table.Th w={80}>Actions</Table.Th>}
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
@@ -403,16 +489,19 @@ export default function ProjectSettingsPage() {
                       </Text>
                     </Table.Td>
                     <Table.Td>
-                      {member.userId === user?.id ? (
-                        <Badge color={roleBadgeColor(member.role)} variant="light" size="sm">
-                          {roleLabel(member.role)}
+                      {!canManage || member.userId === user?.id ? (
+                        <Badge color={projectRoleColor(member.role)} variant="light" size="sm">
+                          {projectRoleLabel(member.role)}
                         </Badge>
                       ) : (
                         <Select
                           size="xs"
                           w={150}
-                          data={ROLE_OPTIONS}
+                          data={PROJECT_ROLE_OPTIONS}
                           value={member.role}
+                          allowDeselect={false}
+                          disabled={membersBusy}
+                          aria-label={`Role of ${member.displayName}`}
                           onChange={(value) => {
                             if (value && value !== member.role) {
                               updateRoleMutation.mutate({
@@ -424,19 +513,23 @@ export default function ProjectSettingsPage() {
                         />
                       )}
                     </Table.Td>
-                    <Table.Td>
-                      {member.userId !== user?.id && (
-                        <ActionIcon
-                          variant="subtle"
-                          color="red"
-                          size="sm"
-                          onClick={() => handleRemoveMember(member)}
-                          title="Remove member"
-                        >
-                          <IconTrash size={14} />
-                        </ActionIcon>
-                      )}
-                    </Table.Td>
+                    {canManage && (
+                      <Table.Td>
+                        {member.userId !== user?.id && (
+                          <ActionIcon
+                            variant="subtle"
+                            color="red"
+                            size="sm"
+                            disabled={membersBusy}
+                            onClick={() => handleRemoveMember(member)}
+                            title="Remove member"
+                            aria-label={`Remove ${member.displayName}`}
+                          >
+                            <IconTrash size={14} />
+                          </ActionIcon>
+                        )}
+                      </Table.Td>
+                    )}
                   </Table.Tr>
                 ))}
               </Table.Tbody>
@@ -446,7 +539,7 @@ export default function ProjectSettingsPage() {
       </Card>
 
       {/* Danger Zone */}
-      {isAdmin && (
+      {isInstanceAdmin && (
         <Card withBorder radius="md" padding="md" style={{ borderColor: 'var(--mantine-color-red-4)' }}>
           <Stack gap="md">
             <Title order={4} c="red">
@@ -457,15 +550,14 @@ export default function ProjectSettingsPage() {
               variant="light"
               icon={<IconAlertTriangle size={16} />}
             >
-              Deleting a project permanently removes all words, configuration, rules,
-              builders, and version history. This cannot be undone.
+              Deleting a project removes it and all its words, configuration, rules, builders,
+              and version history from Laiven. It can&apos;t be restored from the app.
             </Alert>
             <Button
               color="red"
               variant="outline"
               leftSection={<IconTrash size={16} />}
-              onClick={handleDeleteProject}
-              loading={deleteMutation.isPending}
+              onClick={() => setDeleteOpen(true)}
               style={{ alignSelf: 'flex-end' }}
             >
               Delete Project
@@ -474,57 +566,12 @@ export default function ProjectSettingsPage() {
         </Card>
       )}
 
-      {/* Add Member Modal */}
-      <Modal
-        opened={addMemberOpen}
-        onClose={() => {
-          setAddMemberOpen(false);
-          addMemberForm.reset();
-        }}
-        title="Add Member"
-        centered
-        closeOnClickOutside={false}
-      >
-        <form
-          onSubmit={addMemberForm.onSubmit((values) =>
-            addMemberMutation.mutate(values),
-          )}
-        >
-          <Stack gap="md">
-            <Select
-              label="User"
-              placeholder="Select a user"
-              data={availableUsers.map((u: UserRecord) => ({
-                value: u.id,
-                label: `${u.displayName} (${u.email})`,
-              }))}
-              searchable
-              required
-              {...addMemberForm.getInputProps('userId')}
-            />
-            <Select
-              label="Role"
-              data={ROLE_OPTIONS}
-              required
-              {...addMemberForm.getInputProps('role')}
-            />
-            <Group justify="flex-end">
-              <Button
-                variant="default"
-                onClick={() => {
-                  setAddMemberOpen(false);
-                  addMemberForm.reset();
-                }}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" loading={addMemberMutation.isPending}>
-                Add
-              </Button>
-            </Group>
-          </Stack>
-        </form>
-      </Modal>
+      {addMemberOpen && (
+        <AddMemberModal projectId={project.id} onClose={() => setAddMemberOpen(false)} />
+      )}
+      {deleteOpen && (
+        <DeleteProjectModal project={project} onClose={() => setDeleteOpen(false)} />
+      )}
     </Stack>
   );
 }

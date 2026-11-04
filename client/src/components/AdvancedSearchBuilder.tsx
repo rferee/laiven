@@ -4,6 +4,7 @@ import {
   Group,
   Stack,
   Select,
+  MultiSelect,
   TextInput,
   NumberInput,
   ActionIcon,
@@ -20,6 +21,7 @@ import {
   IconFolderPlus,
 } from '@tabler/icons-react';
 import type { Attribute } from '@/api/attributes';
+import type { SearchConditionNode as ApiConditionNode } from '@/api/words';
 
 export type LogicOperator = 'AND' | 'OR' | 'NOT';
 
@@ -106,6 +108,14 @@ function getOperatorsForType(type: Attribute['type']) {
 }
 
 const NO_VALUE_OPERATORS = new Set(['is_empty', 'is_not_empty']);
+const LIST_OPERATORS = new Set(['is_one_of', 'is_not_one_of']);
+const NUMBER_OPERATORS = new Set(['greater_than', 'less_than', 'count_equals', 'count_greater_than', 'count_less_than']);
+
+/** The starting value of a condition: a boolean shows False, so that's what it holds. */
+function initialValue(attributeType: Attribute['type'] | undefined, operator: string): unknown {
+  if (attributeType === 'boolean') return false;
+  return LIST_OPERATORS.has(operator) ? [] : '';
+}
 
 let _nextId = 1;
 function generateId(): string {
@@ -142,6 +152,9 @@ function updateNodeInTree(
   nodeId: string,
   updater: (node: SearchNode) => SearchNode,
 ): SearchGroupNode {
+  if (root.id === nodeId) {
+    return updater(root) as SearchGroupNode;
+  }
   return {
     ...root,
     children: root.children.map((child) => {
@@ -202,6 +215,11 @@ interface ConditionRowProps {
   onRemove: (id: string) => void;
 }
 
+/** What a NumberInput shows: a partly typed number such as "-" has to stay in the box. */
+function numberInputValue(value: unknown): number | string {
+  return typeof value === 'number' || typeof value === 'string' ? value : '';
+}
+
 function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRowProps) {
   const selectedAttribute = attributes.find((a) => a.id === condition.attributeId);
   const operators = selectedAttribute
@@ -218,12 +236,34 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
   const handleAttributeChange = (val: string | null) => {
     const attr = attributes.find((a) => a.id === val);
     const newOps = attr ? getOperatorsForType(attr.type) : [];
+    const operator = newOps.length > 0 ? newOps[0].value : '';
     onUpdate(condition.id, {
       attributeId: val ?? '',
-      operator: newOps.length > 0 ? newOps[0].value : '',
-      value: '',
+      operator,
+      value: initialValue(attr?.type, operator),
       valueTo: undefined,
     });
+  };
+
+  const handleOperatorChange = (val: string | null) => {
+    const operator = val ?? '';
+    // A list and a single value don't convert into each other, and a text
+    // value from one operator can't stand in for a number in another.
+    const keepsValue =
+      LIST_OPERATORS.has(operator) === LIST_OPERATORS.has(condition.operator) &&
+      NUMBER_OPERATORS.has(operator) === NUMBER_OPERATORS.has(condition.operator) &&
+      operator !== 'between' &&
+      condition.operator !== 'between';
+    onUpdate(
+      condition.id,
+      keepsValue
+        ? { operator }
+        : {
+            operator,
+            value: initialValue(selectedAttribute?.type, operator),
+            valueTo: undefined,
+          },
+    );
   };
 
   const renderValueInput = () => {
@@ -234,9 +274,9 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
     if (attrType === 'boolean') {
       return (
         <Switch
-          checked={condition.value === true || condition.value === 'true'}
+          checked={condition.value === true}
           onChange={(e) => onUpdate(condition.id, { value: e.currentTarget.checked })}
-          label={condition.value ? 'True' : 'False'}
+          label={condition.value === true ? 'True' : 'False'}
           size="sm"
           style={{ minWidth: 100 }}
         />
@@ -249,7 +289,7 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
           <Group gap="xs" wrap="nowrap">
             <NumberInput
               placeholder="From"
-              value={typeof condition.value === 'number' ? condition.value : ''}
+              value={numberInputValue(condition.value)}
               onChange={(val) => onUpdate(condition.id, { value: val })}
               size="sm"
               style={{ width: 100 }}
@@ -257,7 +297,7 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
             <Text size="sm" c="dimmed">to</Text>
             <NumberInput
               placeholder="To"
-              value={typeof condition.valueTo === 'number' ? condition.valueTo : ''}
+              value={numberInputValue(condition.valueTo)}
               onChange={(val) => onUpdate(condition.id, { valueTo: val })}
               size="sm"
               style={{ width: 100 }}
@@ -268,7 +308,7 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
       return (
         <NumberInput
           placeholder="Value"
-          value={typeof condition.value === 'number' ? condition.value : ''}
+          value={numberInputValue(condition.value)}
           onChange={(val) => onUpdate(condition.id, { value: val })}
           size="sm"
           style={{ minWidth: 120 }}
@@ -284,10 +324,10 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
 
       if (condition.operator === 'is_one_of' || condition.operator === 'is_not_one_of') {
         return (
-          <Select
-            placeholder="Select values"
+          <MultiSelect
+            placeholder={Array.isArray(condition.value) && condition.value.length > 0 ? undefined : 'Select values'}
             data={opts}
-            value={Array.isArray(condition.value) ? (condition.value as string[])[0] ?? null : String(condition.value || '')}
+            value={Array.isArray(condition.value) ? (condition.value as string[]) : []}
             onChange={(val) => onUpdate(condition.id, { value: val })}
             size="sm"
             style={{ minWidth: 160 }}
@@ -301,8 +341,8 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
         <Select
           placeholder="Select value"
           data={opts}
-          value={condition.value != null ? String(condition.value) : null}
-          onChange={(val) => onUpdate(condition.id, { value: val })}
+          value={condition.value ? String(condition.value) : null}
+          onChange={(val) => onUpdate(condition.id, { value: val ?? '' })}
           size="sm"
           style={{ minWidth: 160 }}
           searchable
@@ -311,6 +351,21 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
       );
     }
 
+    if (NUMBER_OPERATORS.has(condition.operator)) {
+      return (
+        <NumberInput
+          placeholder="Count"
+          value={numberInputValue(condition.value)}
+          onChange={(val) => onUpdate(condition.id, { value: val })}
+          size="sm"
+          min={0}
+          allowDecimal={false}
+          style={{ minWidth: 120 }}
+        />
+      );
+    }
+
+    // Default: string-like text input (also for relations, etc.)
     return (
       <TextInput
         placeholder="Value"
@@ -337,7 +392,7 @@ function ConditionRow({ condition, attributes, onUpdate, onRemove }: ConditionRo
         placeholder="Operator"
         data={operators}
         value={condition.operator || null}
-        onChange={(val) => onUpdate(condition.id, { operator: val ?? '' })}
+        onChange={handleOperatorChange}
         size="sm"
         style={{ minWidth: 140 }}
         disabled={!selectedAttribute}
@@ -430,7 +485,7 @@ function ConditionGroup({
       style={{
         borderColor,
         borderStyle: depth > 0 ? 'dashed' : 'solid',
-        backgroundColor: depth > 0 ? 'rgba(0,0,0,0.05)' : undefined,
+        backgroundColor: depth > 0 ? 'var(--mantine-color-dark-7)' : undefined,
       }}
     >
       <Stack gap="xs">
@@ -536,49 +591,120 @@ export default function AdvancedSearchBuilder({
   );
 }
 
+// --- Utility: Convert SearchGroupNode tree to the API's condition tree ---
+
+function isFilledIn(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== '';
+}
+
+function isNumber(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** The condition as a filter, or null while it's still being filled in. */
+function buildCondition(
+  condition: SearchConditionNode,
+  attributes: Attribute[],
+): ApiConditionNode | null {
+  const { attributeId, operator, value, valueTo } = condition;
+  if (!attributeId || !operator) return null;
+  const attr = attributes.find((a) => a.id === attributeId);
+  if (!attr) return null;
+
+  const base = { type: 'attribute' as const, field: attr.identifier, operator };
+
+  if (NO_VALUE_OPERATORS.has(operator)) return base;
+  if (operator === 'between') {
+    return isNumber(value) && isNumber(valueTo) ? { ...base, value: [value, valueTo] } : null;
+  }
+  if (LIST_OPERATORS.has(operator)) {
+    return Array.isArray(value) && value.length > 0 ? { ...base, value } : null;
+  }
+  if (attr.type === 'integer' || NUMBER_OPERATORS.has(operator)) {
+    return isNumber(value) ? { ...base, value } : null;
+  }
+  if (attr.type === 'boolean') {
+    // The word editor shows a boolean that was never set as No, so False finds those too.
+    return value === true
+      ? { ...base, value: true }
+      : { logic: 'OR', children: [{ ...base, value: false }, { ...base, operator: 'is_empty' }] };
+  }
+  return isFilledIn(value) ? { ...base, value } : null;
+}
+
+/**
+ * The tree the search endpoint takes, leaving out conditions still being filled
+ * in and groups left with none. Null when there is nothing to filter on.
+ */
 export function buildSearchConditions(
   group: SearchGroupNode,
   attributes: Attribute[],
-): { conditions?: Array<Record<string, unknown>>; logic?: LogicOperator } | null {
-  const conditions: Array<Record<string, unknown>> = [];
+): ApiConditionNode | null {
+  const children = group.children
+    .map((child) =>
+      child.type === 'condition'
+        ? buildCondition(child, attributes)
+        : buildSearchConditions(child, attributes),
+    )
+    .filter((child): child is ApiConditionNode => child !== null);
 
-  for (const child of group.children) {
-    if (child.type === 'condition') {
-      if (!child.attributeId || !child.operator) continue;
-      const attr = attributes.find((a) => a.id === child.attributeId);
-      if (!attr) continue;
+  return children.length > 0 ? { logic: group.logic, children } : null;
+}
 
-      const cond: Record<string, unknown> = {
-        type: 'attribute',
-        field: attr.identifier,
-        operator: child.operator,
-      };
+// --- Utility: keep a tree in the URL ---
 
-      if (!NO_VALUE_OPERATORS.has(child.operator)) {
-        if (child.operator === 'between') {
-          cond.value = [child.value, child.valueTo];
-        } else {
-          cond.value = child.value;
-        }
-      }
+const MAX_SERIALIZED_DEPTH = 16;
 
-      conditions.push(cond);
-    } else {
-      const nested = buildSearchConditions(child, attributes);
-      if (nested && nested.conditions && nested.conditions.length > 0) {
-        conditions.push({
-          type: 'group',
-          logic: child.logic,
-          children: nested.conditions,
-        });
-      }
-    }
+interface SerializedNode {
+  logic?: LogicOperator;
+  children?: SerializedNode[];
+  attributeId?: string;
+  operator?: string;
+  value?: unknown;
+  valueTo?: unknown;
+}
+
+function toSerialized(node: SearchNode): SerializedNode {
+  if (node.type === 'group') {
+    return { logic: node.logic, children: node.children.map(toSerialized) };
   }
+  const { attributeId, operator, value, valueTo } = node;
+  return { attributeId, operator, value, valueTo };
+}
 
-  if (conditions.length === 0) return null;
+/** The tree as text for a search param, or null if no condition has an attribute yet. */
+export function serializeSearchTree(group: SearchGroupNode): string | null {
+  const hasCondition = (node: SearchNode): boolean =>
+    node.type === 'group' ? node.children.some(hasCondition) : !!node.attributeId;
+  return hasCondition(group) ? JSON.stringify(toSerialized(group)) : null;
+}
 
+function fromSerialized(raw: unknown, depth: number): SearchNode | null {
+  if (typeof raw !== 'object' || raw === null || depth > MAX_SERIALIZED_DEPTH) return null;
+  const node = raw as SerializedNode;
+  if (node.logic !== undefined || node.children !== undefined) {
+    if (!['AND', 'OR', 'NOT'].includes(node.logic ?? '') || !Array.isArray(node.children)) return null;
+    const children = node.children.map((child) => fromSerialized(child, depth + 1));
+    if (children.some((child) => child === null)) return null;
+    return { id: generateId(), type: 'group', logic: node.logic!, children: children as SearchNode[] };
+  }
   return {
-    conditions,
-    logic: group.logic,
+    id: generateId(),
+    type: 'condition',
+    attributeId: typeof node.attributeId === 'string' ? node.attributeId : '',
+    operator: typeof node.operator === 'string' ? node.operator : '',
+    value: node.value ?? '',
+    valueTo: node.valueTo,
   };
+}
+
+/** Reads what serializeSearchTree wrote. A link that was cut or edited gives null. */
+export function parseSearchTree(text: string | null): SearchGroupNode | null {
+  if (!text) return null;
+  try {
+    const node = fromSerialized(JSON.parse(text), 1);
+    return node?.type === 'group' ? node : null;
+  } catch {
+    return null;
+  }
 }

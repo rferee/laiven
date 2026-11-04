@@ -1,26 +1,9 @@
 import apiClient from '@/api/client';
 import type { GraphWarning } from '@/api/rules';
 import type { RegenerationStatus } from '@/api/words';
+import type { NodeGraph, TraceStep } from '@/node-editor/types';
 
-export interface BuilderNode {
-  id: string;
-  type: string;
-  position: { x: number; y: number };
-  data: Record<string, unknown>;
-}
-
-export interface BuilderEdge {
-  id: string;
-  source: string;
-  target: string;
-  sourceHandle?: string;
-  targetHandle?: string;
-}
-
-export interface BuilderGraph {
-  nodes: BuilderNode[];
-  edges: BuilderEdge[];
-}
+export type BuilderGraph = NodeGraph;
 
 export interface Builder {
   id: string;
@@ -43,18 +26,15 @@ export interface CreateBuilderData {
 export interface UpdateBuilderData {
   name?: string;
   graph?: BuilderGraph;
+  /** The `updatedAt` this edit started from: if the builder has changed since, the save is a 409 GRAPH_CHANGED. */
+  expectedUpdatedAt?: string;
 }
 
 export interface BuilderTestInput {
   attributeValues: Record<string, unknown>;
-  derivativeValues?: Record<string, string>;
-}
-
-export interface BuilderTestTrace {
-  nodeId: string;
-  nodeType: string;
-  input: unknown;
-  output: unknown;
+  derivativeValues?: Record<string, string | null>;
+  /** Runs this graph, such as unsaved editor content, instead of the stored one. */
+  graph?: BuilderGraph;
 }
 
 export interface BuilderTestResult {
@@ -63,19 +43,7 @@ export interface BuilderTestResult {
   value: string | null;
   error?: string;
   errorCode?: string;
-  output: string;
-  trace: BuilderTestTrace[];
-}
-
-export interface BuilderVersion {
-  id: string;
-  entityId: string;
-  versionNumber: number;
-  changeType: 'created' | 'updated' | 'deleted';
-  snapshot: Builder;
-  userId: string;
-  userName: string;
-  createdAt: string;
+  trace: TraceStep[];
 }
 
 export async function getBuilders(projectId: string) {
@@ -128,9 +96,3 @@ export async function testBuilder(
   return data;
 }
 
-export async function getBuilderVersions(projectId: string, id: string) {
-  const { data } = await apiClient.get<{ items: BuilderVersion[] }>(
-    `/projects/${projectId}/builders/${id}/versions`,
-  );
-  return data;
-}

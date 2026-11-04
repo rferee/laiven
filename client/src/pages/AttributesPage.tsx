@@ -10,37 +10,47 @@ import {
   Textarea,
   Select,
   Switch,
-  Modal,
   Alert,
+  Modal,
   TagsInput,
   SegmentedControl,
   Input,
 } from '@mantine/core';
-import { useForm } from '@mantine/form';
+import { useForm, type UseFormReturnType } from '@mantine/form';
 import { useDisclosure } from '@mantine/hooks';
+import { notifications } from '@mantine/notifications';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   IconPlus,
   IconAlertCircle,
   IconListDetails,
 } from '@tabler/icons-react';
+import DeleteConfirmModal, { confirmDiscardChanges } from '@/components/DeleteConfirmModal';
+import LoadErrorAlert from '@/components/LoadErrorAlert';
 import SortableList from '@/components/SortableList';
 import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
-import DeleteConfirmModal from '@/components/DeleteConfirmModal';
 import ExpandableCrudRow from '@/components/ExpandableCrudRow';
+import { getApiErrorMessage } from '@/utils/errors';
 import {
   getAttributes,
   createAttribute,
   updateAttribute,
-  reorderAttribute,
+  reorderAttributes,
   deleteAttribute,
   type Attribute,
   type CreateAttributeData,
   type UpdateAttributeData,
   type UniqueMode,
 } from '@/api/attributes';
+import { queryKeys } from '@/utils/queryKeys';
+
+/** These errors show in the form, so the app-wide notification stays out of it. */
+const shownInForm = () => undefined;
+
+const MAX_NAME_LENGTH = 255;
+const MAX_OPTION_LENGTH = 500;
 
 const ATTRIBUTE_TYPES: { value: Attribute['type']; label: string }[] = [
   { value: 'string', label: 'String' },
@@ -70,7 +80,7 @@ function AttributeTypeLabel(type: string): string {
   return ATTRIBUTE_TYPES.find((t) => t.value === type)?.label ?? type;
 }
 
-interface CreateFormValues {
+interface AttributeFormValues {
   name: string;
   type: Attribute['type'];
   required: boolean;
@@ -79,13 +89,143 @@ interface CreateFormValues {
   uniqueMode: UniqueMode;
 }
 
-interface EditFormValues {
-  name: string;
-  type: Attribute['type'];
-  required: boolean;
-  description: string;
-  options: string[];
-  uniqueMode: UniqueMode;
+function useAttributeForm() {
+  return useForm<AttributeFormValues>({
+    initialValues: {
+      name: '',
+      type: 'string',
+      required: false,
+      description: '',
+      options: [],
+      uniqueMode: 'off',
+    },
+    validate: {
+      name: (v) => {
+        if (!v.trim()) return 'Name is required';
+        return v.trim().length > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
+      },
+      options: (v, values) => {
+        if (values.type !== 'one-of') return null;
+        if (v.length === 0) return 'Add at least one option';
+        return v.some((option) => option.length > MAX_OPTION_LENGTH)
+          ? `An option must be at most ${MAX_OPTION_LENGTH} characters`
+          : null;
+      },
+    },
+  });
+}
+
+interface AttributeFormProps {
+  form: UseFormReturnType<AttributeFormValues>;
+  onSubmit: (values: AttributeFormValues) => void;
+  isPending: boolean;
+  errorMessage?: string;
+  onCancel: () => void;
+  submitLabel: string;
+  /** The attribute being edited. Absent when creating one. */
+  attribute?: Attribute;
+}
+
+function AttributeForm({
+  form,
+  onSubmit,
+  isPending,
+  errorMessage,
+  onCancel,
+  submitLabel,
+  attribute,
+}: AttributeFormProps) {
+  const buttonSize = attribute ? 'xs' : 'sm';
+
+  return (
+    <form onSubmit={form.onSubmit(onSubmit)}>
+      <Stack gap="sm">
+        <Group grow align="flex-start">
+          <TextInput
+            label="Name"
+            placeholder="e.g. Word Type, Pronunciation"
+            withAsterisk
+            autoFocus={!attribute}
+            {...form.getInputProps('name')}
+          />
+          <Select
+            label="Type"
+            data={ATTRIBUTE_TYPES}
+            withAsterisk
+            allowDeselect={false}
+            {...form.getInputProps('type')}
+          />
+          <Switch
+            label="Required"
+            mt={28}
+            checked={form.values.required}
+            onChange={(e) => form.setFieldValue('required', e.currentTarget.checked)}
+            style={{ flexGrow: 0, flexShrink: 0 }}
+          />
+        </Group>
+        {attribute ? (
+          <>
+            <TextInput
+              label="Identifier"
+              value={attribute.identifier}
+              disabled
+              description="Fixed at creation: rules, builders and word data refer to it. Renaming only changes the display name."
+            />
+            {form.values.type !== attribute.type && (
+              <Alert color="sunset" variant="light" icon={<IconAlertCircle size={16} />}>
+                The type can only change while no word has a value for this attribute. Values are not converted.
+              </Alert>
+            )}
+          </>
+        ) : (
+          <Text size="xs" c="dimmed">
+            The identifier is generated from the name and can't change later.
+          </Text>
+        )}
+        <Input.Wrapper
+          label="Unique"
+          description="If set, only one word in this project can have this attribute value."
+        >
+          <SegmentedControl
+            fullWidth
+            mt={4}
+            data={UNIQUE_MODE_OPTIONS}
+            value={form.values.uniqueMode}
+            onChange={(val) => form.setFieldValue('uniqueMode', val as UniqueMode)}
+          />
+        </Input.Wrapper>
+        <Textarea
+          label="Description"
+          placeholder="Optional description of this attribute"
+          autosize
+          minRows={2}
+          {...form.getInputProps('description')}
+        />
+        {form.values.type === 'one-of' && (
+          <TagsInput
+            label="Options"
+            placeholder="Type an option and press Enter"
+            description="Define the allowed values for this attribute"
+            withAsterisk
+            {...form.getInputProps('options')}
+          />
+        )}
+        {errorMessage && (
+          <Alert color="red" variant="light">
+            {errorMessage}
+          </Alert>
+        )}
+        <Group justify="flex-end" gap="sm">
+          <Button variant="default" size={buttonSize} onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button type="submit" size={buttonSize} loading={isPending}>
+            {submitLabel}
+          </Button>
+        </Group>
+      </Stack>
+    </form>
+  );
 }
 
 export default function AttributesPage() {
@@ -95,124 +235,152 @@ export default function AttributesPage() {
   const [deleteTarget, setDeleteTarget] = useState<Attribute | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['projects', projectId, 'attributes'],
+  const queryKey = queryKeys.attributes(projectId);
+
+  const { data, isLoading, error, refetch, isRefetching } = useQuery({
+    queryKey,
     queryFn: () => getAttributes(projectId!),
     enabled: !!projectId,
   });
 
   const attributes = data?.items ?? [];
 
-  const createForm = useForm<CreateFormValues>({
-    initialValues: {
-      name: '',
-      type: 'string',
-      required: false,
-      description: '',
-      options: [],
-      uniqueMode: 'off',
-    },
-    validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-    },
-  });
-
-  const editForm = useForm<EditFormValues>({
-    initialValues: {
-      name: '',
-      type: 'string',
-      required: false,
-      description: '',
-      options: [],
-      uniqueMode: 'off',
-    },
-    validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-    },
-  });
+  const createForm = useAttributeForm();
+  const editForm = useAttributeForm();
 
   const createMutation = useMutation({
     mutationFn: (payload: CreateAttributeData) => createAttribute(projectId!, payload),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'attributes'] });
+      queryClient.invalidateQueries({ queryKey });
       closeCreate();
       createForm.reset();
     },
+    onError: shownInForm,
   });
 
   const updateMutation = useMutation({
     mutationFn: ({ id, payload }: { id: string; payload: UpdateAttributeData }) =>
       updateAttribute(projectId!, id, payload),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'attributes'] });
+      queryClient.invalidateQueries({ queryKey });
       setExpandedId(null);
     },
+    onError: shownInForm,
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteAttribute(projectId!, id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'attributes'] });
+    onSuccess: (_result, id) => {
+      setExpandedId((current) => (current === id ? null : current));
+      queryClient.invalidateQueries({ queryKey });
       setDeleteTarget(null);
+    },
+    onError: shownInForm,
+  });
+
+  // The whole order is one request, so a failure leaves the saved order as it was.
+  // Dragging is off while it runs, so two orders can't overlap.
+  const reorderMutation = useMutation({
+    mutationFn: (attributeIds: string[]) => reorderAttributes(projectId!, attributeIds),
+    onMutate: async (attributeIds) => {
+      await queryClient.cancelQueries({ queryKey });
+      const previous = queryClient.getQueryData<{ items: Attribute[] }>(queryKey);
+      if (previous) {
+        const byId = new Map(previous.items.map((attr) => [attr.id, attr]));
+        queryClient.setQueryData(queryKey, {
+          items: attributeIds.flatMap((id, index) => {
+            const attr = byId.get(id);
+            return attr ? [{ ...attr, displayOrder: index }] : [];
+          }),
+        });
+      }
+      return { previous };
+    },
+    onError: (err, _attributeIds, context) => {
+      if (context?.previous) queryClient.setQueryData(queryKey, context.previous);
+      notifications.show({
+        title: 'Order not saved',
+        message: getApiErrorMessage(err, 'Failed to save the new order.'),
+        color: 'red',
+      });
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey });
     },
   });
 
-  const handleCreate = (values: CreateFormValues) => {
-    const payload: CreateAttributeData = {
-      name: values.name,
+  const handleCreate = (values: AttributeFormValues) => {
+    createMutation.mutate({
+      name: values.name.trim(),
       type: values.type,
       required: values.required,
-      description: values.description || undefined,
+      description: values.description.trim() || undefined,
       options: values.type === 'one-of' ? values.options : undefined,
       uniqueMode: values.uniqueMode,
-    };
-    createMutation.mutate(payload);
+    });
   };
 
-  const handleEdit = (id: string, values: EditFormValues) => {
-    const payload: UpdateAttributeData = {
-      name: values.name,
-      type: values.type,
-      required: values.required,
-      description: values.description || undefined,
-      options: values.type === 'one-of' ? values.options : undefined,
-      uniqueMode: values.uniqueMode,
-    };
-    updateMutation.mutate({ id, payload });
+  const handleEdit = (id: string, values: AttributeFormValues) => {
+    updateMutation.mutate({
+      id,
+      payload: {
+        name: values.name.trim(),
+        type: values.type,
+        required: values.required,
+        description: values.description.trim() || null,
+        options: values.type === 'one-of' ? values.options : undefined,
+        uniqueMode: values.uniqueMode,
+      },
+    });
   };
 
-  const handleReorder = async (newIds: string[]) => {
-    for (let i = 0; i < newIds.length; i++) {
-      const id = newIds[i];
-      const attr = attributes.find((a) => a.id === id);
-      if (attr && attr.displayOrder !== i) {
-        await reorderAttribute(projectId!, id, i);
-      }
-    }
-    queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'attributes'] });
+  const handleCloseCreate = () => {
+    closeCreate();
+    createForm.reset();
+    createMutation.reset();
   };
 
-  const handleExpand = (attr: Attribute) => {
+  const toggleExpanded = (attr: Attribute) => {
+    updateMutation.reset();
     if (expandedId === attr.id) {
       setExpandedId(null);
-    } else {
-      setExpandedId(attr.id);
-      editForm.setValues({
-        name: attr.name,
-        type: attr.type,
-        required: attr.required,
-        description: attr.description ?? '',
-        options: attr.options ?? [],
-        uniqueMode: attr.uniqueMode ?? 'off',
-      });
+      return;
     }
+    const values: AttributeFormValues = {
+      name: attr.name,
+      type: attr.type,
+      required: attr.required,
+      description: attr.description ?? '',
+      options: attr.options ?? [],
+      uniqueMode: attr.uniqueMode ?? 'off',
+    };
+    setExpandedId(attr.id);
+    editForm.setValues(values);
+    editForm.resetDirty(values);
+    editForm.clearErrors();
+  };
+
+  const handleHeaderClick = (attr: Attribute) => {
+    if (expandedId && editForm.isDirty()) {
+      confirmDiscardChanges(() => toggleExpanded(attr));
+    } else {
+      toggleExpanded(attr);
+    }
+  };
+
+  const handleOpenDelete = (attr: Attribute) => {
+    deleteMutation.reset();
+    setDeleteTarget(attr);
   };
 
   if (error) {
     return (
-      <Alert icon={<IconAlertCircle size={18} />} color="red" title="Error loading attributes">
-        {(error as Error).message}
-      </Alert>
+      <LoadErrorAlert
+        error={error}
+        fallback="Failed to load attributes."
+        onRetry={() => refetch()}
+        retrying={isRefetching}
+      />
     );
   }
 
@@ -246,7 +414,8 @@ export default function AttributesPage() {
         <Stack gap="xs">
           <SortableList
             items={attributes}
-            onReorder={handleReorder}
+            onReorder={(attributeIds) => reorderMutation.mutate(attributeIds)}
+            disabled={reorderMutation.isPending}
             renderItem={(attr, _isDragging, dragHandleProps) => {
               const badges: { label: string; color?: string }[] = [
                 { label: AttributeTypeLabel(attr.type), color: TYPE_COLORS[attr.type] ?? 'gray' },
@@ -276,81 +445,29 @@ export default function AttributesPage() {
                     ) : undefined
                   }
                   expanded={expandedId === attr.id}
-                  onToggle={() => handleExpand(attr)}
-                  onDelete={() => setDeleteTarget(attr)}
+                  onToggle={() => handleHeaderClick(attr)}
+                  onDelete={() => handleOpenDelete(attr)}
                   dragHandle={dragHandleProps}
-                  deleteAriaLabel="Delete attribute"
+                  rowLabel={attr.name}
+                  deleteAriaLabel={`Delete ${attr.name}`}
                   expandedContent={
-                    <form
-                      onSubmit={editForm.onSubmit((values) => handleEdit(attr.id, values))}
-                      onClick={(e) => e.stopPropagation()}
-                      onMouseDown={(e) => e.stopPropagation()}
-                    >
-                      <Stack gap="sm" pt="sm" style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}>
-                        <Group grow align="flex-end">
-                          <TextInput
-                            label="Name"
-                            placeholder="Attribute name"
-                            {...editForm.getInputProps('name')}
-                          />
-                          <Select
-                            label="Type"
-                            data={ATTRIBUTE_TYPES}
-                            {...editForm.getInputProps('type')}
-                          />
-                          <Switch
-                            label="Required"
-                            checked={editForm.values.required}
-                            onChange={(e) => editForm.setFieldValue('required', e.currentTarget.checked)}
-                            style={{ flexGrow: 0, flexShrink: 0 }}
-                          />
-                        </Group>
-                        <Input.Wrapper
-                          label="Unique"
-                          description="If set, only one word in this project can have this attribute value."
-                        >
-                          <SegmentedControl
-                            fullWidth
-                            mt={4}
-                            data={UNIQUE_MODE_OPTIONS}
-                            value={editForm.values.uniqueMode}
-                            onChange={(val) => editForm.setFieldValue('uniqueMode', val as UniqueMode)}
-                          />
-                        </Input.Wrapper>
-                        <Textarea
-                          label="Description"
-                          placeholder="Optional description"
-                          autosize
-                          minRows={2}
-                          {...editForm.getInputProps('description')}
+                    expandedId === attr.id && (
+                      <div style={{ paddingTop: 12, borderTop: '1px solid var(--mantine-color-default-border)' }}>
+                        <AttributeForm
+                          form={editForm}
+                          onSubmit={(values) => handleEdit(attr.id, values)}
+                          isPending={updateMutation.isPending}
+                          errorMessage={
+                            updateMutation.isError
+                              ? getApiErrorMessage(updateMutation.error, 'Failed to save the attribute.')
+                              : undefined
+                          }
+                          onCancel={() => toggleExpanded(attr)}
+                          submitLabel="Save Changes"
+                          attribute={attr}
                         />
-                        {editForm.values.type === 'one-of' && (
-                          <TagsInput
-                            label="Options"
-                            placeholder="Type an option and press Enter"
-                            value={editForm.values.options}
-                            onChange={(val) => editForm.setFieldValue('options', val)}
-                          />
-                        )}
-                        <Group justify="flex-end" gap="sm">
-                          <Button variant="default" size="xs" onClick={() => setExpandedId(null)}>
-                            Cancel
-                          </Button>
-                          <Button
-                            type="submit"
-                            size="xs"
-                            loading={updateMutation.isPending}
-                          >
-                            Save Changes
-                          </Button>
-                        </Group>
-                        {updateMutation.isError && (
-                          <Alert color="red" variant="light">
-                            {(updateMutation.error as Error).message}
-                          </Alert>
-                        )}
-                      </Stack>
-                    </form>
+                      </div>
+                    )
                   }
                 />
               );
@@ -362,99 +479,31 @@ export default function AttributesPage() {
       {/* Create Modal */}
       <Modal
         opened={createOpened}
-        onClose={() => {
-          closeCreate();
-          createForm.reset();
-        }}
+        onClose={handleCloseCreate}
         title="Add Attribute"
         size="md"
         closeOnClickOutside={false}
       >
-        <form onSubmit={createForm.onSubmit(handleCreate)}>
-          <Stack gap="md">
-            <Group grow align="flex-end">
-              <TextInput
-                label="Name"
-                placeholder="e.g. Word Type, Pronunciation"
-                withAsterisk
-                autoFocus
-                {...createForm.getInputProps('name')}
-              />
-              <Select
-                label="Type"
-                data={ATTRIBUTE_TYPES}
-                withAsterisk
-                {...createForm.getInputProps('type')}
-              />
-              <Switch
-                label="Required"
-                checked={createForm.values.required}
-                onChange={(e) => createForm.setFieldValue('required', e.currentTarget.checked)}
-                style={{ flexGrow: 0, flexShrink: 0 }}
-              />
-            </Group>
-            <Input.Wrapper
-              label="Unique"
-              description="If set, only one word in this project can have this attribute value."
-            >
-              <SegmentedControl
-                fullWidth
-                mt={4}
-                data={UNIQUE_MODE_OPTIONS}
-                value={createForm.values.uniqueMode}
-                onChange={(val) => createForm.setFieldValue('uniqueMode', val as UniqueMode)}
-              />
-            </Input.Wrapper>
-            <Textarea
-              label="Description"
-              placeholder="Optional description of this attribute"
-              autosize
-              minRows={2}
-              {...createForm.getInputProps('description')}
-            />
-            {createForm.values.type === 'one-of' && (
-              <TagsInput
-                label="Options"
-                placeholder="Type an option and press Enter"
-                description="Define the allowed values for this attribute"
-                value={createForm.values.options}
-                onChange={(val) => createForm.setFieldValue('options', val)}
-              />
-            )}
-            {createMutation.isError && (
-              <Alert color="red" variant="light">
-                {(createMutation.error as Error).message}
-              </Alert>
-            )}
-            <Group justify="flex-end" gap="sm">
-              <Button
-                variant="default"
-                onClick={() => {
-                  closeCreate();
-                  createForm.reset();
-                }}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" loading={createMutation.isPending}>
-                Create Attribute
-              </Button>
-            </Group>
-          </Stack>
-        </form>
+        <AttributeForm
+          form={createForm}
+          onSubmit={handleCreate}
+          isPending={createMutation.isPending}
+          errorMessage={
+            createMutation.isError
+              ? getApiErrorMessage(createMutation.error, 'Failed to create the attribute.')
+              : undefined
+          }
+          onCancel={handleCloseCreate}
+          submitLabel="Create Attribute"
+        />
       </Modal>
 
-      {/* Delete Confirmation Modal */}
       <DeleteConfirmModal
         target={deleteTarget}
         onClose={() => setDeleteTarget(null)}
         entityLabel="Attribute"
-        warning={
-          <Text size="sm">
-            This may affect rules and builders that reference this attribute, and all
-            values of this attribute on existing words will be lost.
-          </Text>
-        }
+        projectId={projectId!}
+        warning="Words will no longer show this attribute's values. Deleting is refused while a rule or builder reads it."
         mutation={deleteMutation}
         onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
       />

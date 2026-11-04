@@ -10,8 +10,8 @@ export interface Attribute {
   type: 'string' | 'one-of' | 'integer' | 'boolean' | 'single-relation' | 'multiple-relation';
   required: boolean;
   displayOrder: number;
-  description?: string;
-  options?: string[];
+  description?: string | null;
+  options?: string[] | null;
   uniqueMode: UniqueMode;
   createdAt: string;
   updatedAt: string;
@@ -26,24 +26,14 @@ export interface CreateAttributeData {
   uniqueMode?: UniqueMode;
 }
 
+/** `description: null` clears it. Options go away by themselves when the type isn't one-of. */
 export interface UpdateAttributeData {
   name?: string;
   type?: Attribute['type'];
   required?: boolean;
-  description?: string;
+  description?: string | null;
   options?: string[];
   uniqueMode?: UniqueMode;
-}
-
-export interface AttributeVersion {
-  id: string;
-  entityId: string;
-  versionNumber: number;
-  changeType: 'created' | 'updated' | 'deleted';
-  snapshot: Attribute;
-  userId: string;
-  userName: string;
-  createdAt: string;
 }
 
 export async function getAttributes(projectId: string) {
@@ -73,18 +63,6 @@ export async function updateAttribute(
   return data;
 }
 
-export async function reorderAttribute(
-  projectId: string,
-  id: string,
-  displayOrder: number,
-) {
-  const { data } = await apiClient.patch<Attribute>(
-    `/projects/${projectId}/attributes/${id}/order`,
-    { displayOrder },
-  );
-  return data;
-}
-
 /** Sets the whole order at once. `attributeIds` must list every attribute exactly once. */
 export async function reorderAttributes(projectId: string, attributeIds: string[]) {
   const { data } = await apiClient.put<{ success: true }>(
@@ -98,9 +76,3 @@ export async function deleteAttribute(projectId: string, id: string) {
   await apiClient.delete(`/projects/${projectId}/attributes/${id}`);
 }
 
-export async function getAttributeVersions(projectId: string, id: string) {
-  const { data } = await apiClient.get<{ items: AttributeVersion[] }>(
-    `/projects/${projectId}/attributes/${id}/versions`,
-  );
-  return data;
-}

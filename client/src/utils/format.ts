@@ -27,6 +27,18 @@ export function formatDateTime(value: string | Date | null | undefined): string 
   }).format(date);
 }
 
+function calendarDayDifference(date: Date, from: Date): number {
+  // Date.UTC of the local calendar fields: unaffected by daylight saving changes.
+  const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.round((day(date) - day(from)) / 86_400_000);
+}
+
+/**
+ * Format a date as a short human-friendly relative string
+ * (e.g. "just now", "2 hours ago", "yesterday", "3 days ago").
+ * Falls back to `formatDate` for anything older than ~30 days.
+ * Returns an empty string for null/undefined/invalid values.
+ */
 export function formatRelative(value: string | Date | null | undefined): string {
   const date = toDate(value);
   if (!date) return '';
@@ -36,11 +48,11 @@ export function formatRelative(value: string | Date | null | undefined): string 
   const diffSec = Math.round(diffMs / 1000);
   const absSec = Math.abs(diffSec);
 
-  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+  // Checked before Intl: its output for a few seconds depends on the browser's
+  // language, so it can't be recognised and replaced afterwards.
+  if (absSec < 45) return 'just now';
 
-  if (absSec < 45) {
-    return rtf.format(diffSec === 0 ? 0 : diffSec < 0 ? -1 : 1, 'second').replace('1 second ago', 'just now').replace('in 1 second', 'just now');
-  }
+  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
 
   const diffMin = Math.round(diffSec / 60);
   if (Math.abs(diffMin) < 45) {
@@ -52,10 +64,36 @@ export function formatRelative(value: string | Date | null | undefined): string 
     return rtf.format(diffHour, 'hour');
   }
 
-  const diffDay = Math.round(diffSec / 86400);
+  // Whole calendar days, so "yesterday" is never today's date.
+  const diffDay = calendarDayDifference(date, new Date(now));
+  if (diffDay === 0) {
+    return rtf.format(diffHour, 'hour');
+  }
   if (Math.abs(diffDay) < 30) {
     return rtf.format(diffDay, 'day');
   }
 
   return formatDate(date);
+}
+
+/**
+ * The first character of a name for an avatar, whole even when it is an emoji or a
+ * supplementary-plane letter.
+ */
+export function nameInitial(name: string | null | undefined, fallback = 'U'): string {
+  const text = name?.trim();
+  if (!text) return fallback;
+  const [first] = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
+  return first.segment.toLocaleUpperCase();
+}
+
+/**
+ * Format a word's attribute value for display.
+ * Returns an empty string for a value that isn't set.
+ */
+export function formatAttributeValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (Array.isArray(value)) return value.join(', ');
+  return String(value);
 }

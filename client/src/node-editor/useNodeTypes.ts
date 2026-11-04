@@ -17,20 +17,26 @@ export interface UseNodeTypesResult {
   categories: NodeCategory[];
   getNodeTypeInfo: (type: string) => NodeTypeInfo | undefined;
   isLoading: boolean;
+  /** The registry could not be loaded at all, so no graph can be shown truthfully. */
+  isError: boolean;
+  error: unknown;
+  refetch: () => void;
 }
 
 /**
- * React Query hook that fetches the full node-type registry from the
- * backend once and caches it indefinitely. The backend is the single
- * source of truth for node metadata (palette entries, ports, config
- * fields, descriptions); the frontend simply renders whatever it sees.
+ * React Query hook that fetches the full node-type registry from the backend.
+ * The backend is the single source of truth for node metadata (palette entries,
+ * ports, config fields, descriptions); the frontend simply renders whatever it
+ * sees. Every node on the canvas reads this hook, so it refetches only when stale,
+ * not each time one mounts, which still picks up a server upgrade.
  */
 export function useNodeTypes(): UseNodeTypesResult {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['node-types'],
     queryFn: fetchNodeTypes,
-    staleTime: Infinity,
+    staleTime: 5 * 60 * 1000,
     gcTime: Infinity,
+    refetchOnMount: true,
   });
 
   const nodeTypes = useMemo<NodeTypeInfo[]>(() => data ?? [], [data]);
@@ -59,5 +65,15 @@ export function useNodeTypes(): UseNodeTypesResult {
     [typeIndex],
   );
 
-  return { nodeTypes, categories, getNodeTypeInfo, isLoading };
+  return {
+    nodeTypes,
+    categories,
+    getNodeTypeInfo,
+    isLoading,
+    isError: isError && !data,
+    error,
+    refetch: () => {
+      void refetch();
+    },
+  };
 }

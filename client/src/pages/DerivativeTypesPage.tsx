@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import { notifications } from '@mantine/notifications';
 import {
   Button,
   Group,
@@ -41,26 +42,51 @@ import {
   type CreateDerivativeTypeData,
   type UpdateDerivativeTypeData,
 } from '@/api/derivative-types';
-import { getBuilders, type Builder } from '@/api/builders';
-import { createRule, type CreateRuleData } from '@/api/rules';
+import { getBuilders } from '@/api/builders';
+import { createAndLinkRule, type CreateRuleData } from '@/api/rules';
+import DeleteConfirmModal, { confirmAction } from '@/components/DeleteConfirmModal';
+import LoadErrorAlert from '@/components/LoadErrorAlert';
 import RulePickerModal from '@/components/RulePickerModal';
 import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
-import DeleteConfirmModal from '@/components/DeleteConfirmModal';
+import { useRegenerationReport } from '@/hooks/useRegenerationReport';
+import { getApiErrorMessage } from '@/utils/errors';
+import { queryKeys } from '@/utils/queryKeys';
 
+/** These errors show in the form, so the app-wide notification stays out of it. */
+const shownInForm = () => undefined;
+
+const MAX_LENGTH = 255;
+const RESERVED_IDENTIFIERS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** The server's slug: letters, marks and digits of any script. */
 function slugify(name: string): string {
   return name
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_|_$/g, '');
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function validateName(value: string): string | null {
+  if (!value.trim()) return 'Name is required';
+  return value.trim().length > MAX_LENGTH ? `Name must be at most ${MAX_LENGTH} characters` : null;
+}
+
+function validateIdentifier(value: string): string | null {
+  const identifier = value.trim().normalize('NFC');
+  if (!identifier) return 'Identifier is required';
+  if (identifier.length > MAX_LENGTH) return `Identifier must be at most ${MAX_LENGTH} characters`;
+  if (!/^[\p{L}\p{M}\p{N}_-]+$/u.test(identifier)) return 'Identifier may only contain letters, digits, _ and -';
+  return RESERVED_IDENTIFIERS.has(identifier) ? 'This identifier is reserved' : null;
 }
 
 interface FormValues {
   name: string;
   identifier: string;
   required: boolean;
-  builderId: string;
+  builderId: string | null;
   dependencies: string[];
 }
 
@@ -70,17 +96,17 @@ interface RuleCreateFormValues {
 }
 
 function handleNameChange(value: string, form: ReturnType<typeof useForm<FormValues>>, isCreate: boolean) {
-  form.setFieldValue('name', value);
-  if (isCreate) {
+  // The identifier follows the name until someone edits it by hand.
+  if (isCreate && form.values.identifier === slugify(form.values.name)) {
     form.setFieldValue('identifier', slugify(value));
   }
+  form.setFieldValue('name', value);
 }
 
 interface DerivativeTypeFormProps {
   form: ReturnType<typeof useForm<FormValues>>;
   onSubmit: (values: FormValues) => void;
   isPending: boolean;
-  isError: boolean;
   errorMessage?: string;
   onCancel: () => void;
   submitLabel: string;
@@ -88,13 +114,16 @@ interface DerivativeTypeFormProps {
   excludeId?: string;
   derivativeTypes: DerivativeType[];
   builderOptions: { value: string; label: string }[];
+  /** Set when the builders couldn't be loaded, so none can be picked. */
+  buildersError?: string;
+  /** The builder saved on the type being edited. */
+  savedBuilderId?: string | null;
 }
 
 function DerivativeTypeForm({
   form,
   onSubmit,
   isPending,
-  isError,
   errorMessage,
   onCancel,
   submitLabel,
@@ -102,6 +131,8 @@ function DerivativeTypeForm({
   excludeId,
   derivativeTypes,
   builderOptions,
+  buildersError,
+  savedBuilderId,
 }: DerivativeTypeFormProps) {
   const dependencyOptions = derivativeTypes
     .filter((dt) => dt.id !== excludeId)
@@ -122,8 +153,13 @@ function DerivativeTypeForm({
         <TextInput
           label="Identifier"
           placeholder="machine_friendly_slug"
-          withAsterisk
-          description="Machine-friendly slug used in rules and builders"
+          withAsterisk={isCreate}
+          disabled={!isCreate}
+          description={
+            isCreate
+              ? "Letters, digits, _ and -. Used in rules and builders, and can't change later."
+              : 'Fixed at creation: rules, builders and word data refer to it.'
+          }
           {...form.getInputProps('identifier')}
         />
         <Switch
@@ -138,8 +174,16 @@ function DerivativeTypeForm({
           data={builderOptions}
           clearable
           searchable
+          disabled={!!buildersError}
           {...form.getInputProps('builderId')}
+          error={buildersError ?? form.errors.builderId}
         />
+        {savedBuilderId && !form.values.builderId && (
+          <Alert color="sunset" variant="light" icon={<IconAlertCircle size={16} />}>
+            Without a builder this type is no longer generated. Generated values on words are emptied; values edited by
+            hand stay.
+          </Alert>
+        )}
         <MultiSelect
           label="Dependencies"
           description="Other derivative types that must be computed before this one"
@@ -148,7 +192,7 @@ function DerivativeTypeForm({
           clearable
           {...form.getInputProps('dependencies')}
         />
-        {isError && (
+        {errorMessage && (
           <Alert color="red" variant="light">
             {errorMessage}
           </Alert>
@@ -175,6 +219,7 @@ export default function DerivativeTypesPage() {
   const [deleteTarget, setDeleteTarget] = useState<DerivativeType | null>(null);
   const [pickerForDt, setPickerForDt] = useState<DerivativeType | null>(null);
   const [createRuleForDt, setCreateRuleForDt] = useState<DerivativeType | null>(null);
+  const { report: reportRegeneration } = useRegenerationReport(projectId);
   const ruleCreateForm = useForm<RuleCreateFormValues>({
     initialValues: { name: '', description: '' },
     validate: {
@@ -182,13 +227,13 @@ export default function DerivativeTypesPage() {
     },
   });
 
-  const { data: typesData, isLoading: typesLoading, error: typesError } = useQuery({
-    queryKey: ['projects', projectId, 'derivative-types'],
+  const { data: typesData, isLoading: typesLoading, error: typesError, refetch: refetchTypes, isRefetching: typesRefetching } = useQuery({
+    queryKey: queryKeys.derivativeTypes(projectId),
     queryFn: () => getDerivativeTypes(projectId!),
     enabled: !!projectId,
   });
 
-  const { data: buildersData } = useQuery({
+  const { data: buildersData, error: buildersError, refetch: refetchBuilders, isRefetching: buildersRefetching } = useQuery({
     queryKey: ['projects', projectId, 'builders'],
     queryFn: () => getBuilders(projectId!),
     enabled: !!projectId,
@@ -202,10 +247,19 @@ export default function DerivativeTypesPage() {
     ...builders.map((b) => ({ value: b.id, label: b.name })),
   ];
 
-  const builderMap = new Map<string, Builder>();
-  for (const b of builders) {
-    builderMap.set(b.id, b);
-  }
+  const buildersErrorMessage = buildersError ? "The builders could not be loaded, so this can't be changed." : undefined;
+
+  // A saved builder that isn't on offer stays selectable, so saving other fields keeps it.
+  const editBuilderOptions =
+    editTarget?.builderId && !builders.some((b) => b.id === editTarget.builderId)
+      ? [
+          ...builderOptions,
+          {
+            value: editTarget.builderId,
+            label: editTarget.builderName ?? 'Deleted builder (choose another or None)',
+          },
+        ]
+      : builderOptions;
 
   const createForm = useForm<FormValues>({
     initialValues: {
@@ -216,8 +270,8 @@ export default function DerivativeTypesPage() {
       dependencies: [],
     },
     validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-      identifier: (v) => (!v.trim() ? 'Identifier is required' : null),
+      name: validateName,
+      identifier: validateIdentifier,
     },
   });
 
@@ -230,73 +284,94 @@ export default function DerivativeTypesPage() {
       dependencies: [],
     },
     validate: {
-      name: (v) => (!v.trim() ? 'Name is required' : null),
-      identifier: (v) => (!v.trim() ? 'Identifier is required' : null),
+      name: validateName,
     },
   });
 
   const createMutation = useMutation({
     mutationFn: (payload: CreateDerivativeTypeData) =>
       createDerivativeType(projectId!, payload),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'derivative-types'] });
+    onSuccess: (created) => {
+      reportRegeneration(created.regeneration);
+      queryClient.invalidateQueries({ queryKey: queryKeys.derivativeTypes(projectId) });
       closeCreate();
       createForm.reset();
     },
+    onError: shownInForm,
   });
 
   const updateMutation = useMutation({
     mutationFn: ({ id, payload }: { id: string; payload: UpdateDerivativeTypeData }) =>
       updateDerivativeType(projectId!, id, payload),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'derivative-types'] });
+    onSuccess: (updated) => {
+      reportRegeneration(updated.regeneration);
+      queryClient.invalidateQueries({ queryKey: queryKeys.derivativeTypes(projectId) });
       setEditTarget(null);
     },
+    onError: shownInForm,
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteDerivativeType(projectId!, id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'derivative-types'] });
+    onSuccess: (result) => {
+      reportRegeneration(result.regeneration);
+      queryClient.invalidateQueries({ queryKey: queryKeys.derivativeTypes(projectId) });
       setDeleteTarget(null);
     },
+    onError: shownInForm,
   });
 
   const invalidateAll = () => {
-    queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'derivative-types'] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.derivativeTypes(projectId) });
     queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
+  };
+
+  const notifyLinkError = (err: unknown, fallback: string) => {
+    notifications.show({ title: 'Error', message: getApiErrorMessage(err, fallback), color: 'red' });
   };
 
   const linkRuleMutation = useMutation({
     mutationFn: ({ dtId, ruleId }: { dtId: string; ruleId: string }) =>
       linkApplicabilityRule(projectId!, dtId, { ruleId }),
-    onSuccess: () => invalidateAll(),
+    onSuccess: (link) => {
+      invalidateAll();
+      reportRegeneration(link.regeneration);
+    },
+    onError: (err) => notifyLinkError(err, 'Failed to link the rule.'),
   });
 
   const unlinkRuleMutation = useMutation({
     mutationFn: ({ dtId, linkId }: { dtId: string; linkId: string }) =>
       unlinkApplicabilityRule(projectId!, dtId, linkId),
-    onSuccess: () => invalidateAll(),
+    onSuccess: (result) => {
+      invalidateAll();
+      reportRegeneration(result.regeneration);
+    },
+    onError: (err) => {
+      // The list may be out of date: the rule may already be gone.
+      invalidateAll();
+      notifyLinkError(err, 'Failed to unlink the rule.');
+    },
   });
 
   const createAndLinkMutation = useMutation({
-    mutationFn: async ({
+    mutationFn: ({
       dtId,
       payload,
     }: {
       dtId: string;
       payload: CreateRuleData;
-    }) => {
-      const created = await createRule(projectId!, payload);
-      await linkApplicabilityRule(projectId!, dtId, { ruleId: created.id });
-      return created;
-    },
+    }) =>
+      createAndLinkRule(projectId!, payload, (ruleId) =>
+        linkApplicabilityRule(projectId!, dtId, { ruleId }),
+      ),
     onSuccess: (created) => {
       invalidateAll();
       setCreateRuleForDt(null);
       ruleCreateForm.reset();
       navigate(`/projects/${projectId}/rules/${created.id}/editor`);
     },
+    onError: shownInForm,
   });
 
   const handleCreateAndLinkRule = (values: RuleCreateFormValues) => {
@@ -313,8 +388,8 @@ export default function DerivativeTypesPage() {
 
   const handleCreate = (values: FormValues) => {
     const payload: CreateDerivativeTypeData = {
-      name: values.name,
-      identifier: values.identifier,
+      name: values.name.trim(),
+      identifier: values.identifier.trim(),
       required: values.required,
       builderId: values.builderId || undefined,
       dependencies: values.dependencies.length > 0 ? values.dependencies : undefined,
@@ -325,12 +400,40 @@ export default function DerivativeTypesPage() {
   const handleEdit = (values: FormValues) => {
     if (!editTarget) return;
     const payload: UpdateDerivativeTypeData = {
-      name: values.name,
+      name: values.name.trim(),
       required: values.required,
-      builderId: values.builderId || undefined,
-      dependencies: values.dependencies.length > 0 ? values.dependencies : undefined,
+      builderId: values.builderId || null,
+      dependencies: values.dependencies,
     };
     updateMutation.mutate({ id: editTarget.id, payload });
+  };
+
+  const handleCloseCreate = () => {
+    closeCreate();
+    createForm.reset();
+    createMutation.reset();
+  };
+
+  const handleCloseEdit = () => {
+    setEditTarget(null);
+    updateMutation.reset();
+  };
+
+  const handleOpenDelete = (dt: DerivativeType) => {
+    deleteMutation.reset();
+    setDeleteTarget(dt);
+  };
+
+  const handleUnlinkRule = (dt: DerivativeType, link: DerivativeType['applicabilityRules'][number]) => {
+    const isLast = dt.applicabilityRules.length === 1;
+    confirmAction({
+      title: 'Unlink rule',
+      message: `Unlink "${link.ruleName}" from ${dt.name}?${
+        isLast ? ' It is the last rule, so this type will then apply to all words.' : ''
+      } Derivatives are regenerated. The rule stays in the library.`,
+      confirmLabel: 'Unlink',
+      onConfirm: () => unlinkRuleMutation.mutate({ dtId: dt.id, linkId: link.id }),
+    });
   };
 
   const handleOpenEdit = (dt: DerivativeType) => {
@@ -339,16 +442,25 @@ export default function DerivativeTypesPage() {
       name: dt.name,
       identifier: dt.identifier,
       required: dt.required,
-      builderId: dt.builderId ?? '',
+      builderId: dt.builderId ?? null,
       dependencies: dt.dependencies.map((d) => d.derivativeTypeId),
     });
   };
 
+  const deleteDependents = deleteTarget
+    ? derivativeTypes
+        .filter((dt) => dt.dependencies.some((dep) => dep.derivativeTypeId === deleteTarget.id))
+        .map((dt) => ({ kind: 'derivative_type' as const, id: dt.id, name: dt.name }))
+    : [];
+
   if (typesError) {
     return (
-      <Alert icon={<IconAlertCircle size={18} />} color="red" title="Error loading derivative types">
-        {(typesError as Error).message}
-      </Alert>
+      <LoadErrorAlert
+        error={typesError}
+        fallback="Failed to load derivative types."
+        onRetry={() => refetchTypes()}
+        retrying={typesRefetching}
+      />
     );
   }
 
@@ -364,6 +476,14 @@ export default function DerivativeTypesPage() {
           </Button>
         }
       />
+      {buildersError && (
+        <LoadErrorAlert
+          error={buildersError}
+          fallback="Failed to load builders, so a type's builder can't be changed for now."
+          onRetry={() => refetchBuilders()}
+          retrying={buildersRefetching}
+        />
+      )}
 
       {typesLoading ? (
         <SkeletonList height={52} />
@@ -396,7 +516,6 @@ export default function DerivativeTypesPage() {
             </Table.Thead>
             <Table.Tbody>
               {derivativeTypes.map((dt) => {
-                const builder = dt.builderId ? builderMap.get(dt.builderId) : null;
                 const applicabilityRules = dt.applicabilityRules ?? [];
 
                 return (
@@ -423,21 +542,27 @@ export default function DerivativeTypesPage() {
                       )}
                     </Table.Td>
                     <Table.Td>
-                      {builder ? (
+                      {dt.builderId && dt.builderName ? (
                         <Anchor
                           size="sm"
                           onClick={(e) => {
                             e.stopPropagation();
                             navigate(
-                              `/projects/${projectId}/builders/${builder.id}/editor`,
+                              `/projects/${projectId}/builders/${dt.builderId}/editor`,
                             );
                           }}
                         >
                           <Group gap={4} wrap="nowrap">
                             <IconLink size={12} />
-                            {builder.name}
+                            {dt.builderName}
                           </Group>
                         </Anchor>
+                      ) : dt.builderId ? (
+                        <Tooltip label="Its builder no longer exists. Edit this type to pick another or None." withArrow>
+                          <Badge size="sm" variant="light" color="red">
+                            Builder deleted
+                          </Badge>
+                        </Tooltip>
                       ) : (
                         <Text size="sm" c="dimmed">
                           --
@@ -484,12 +609,11 @@ export default function DerivativeTypesPage() {
                                   size="xs"
                                   variant="subtle"
                                   color="gray"
+                                  aria-label={`Unlink ${link.ruleName}`}
+                                  disabled={unlinkRuleMutation.isPending}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    unlinkRuleMutation.mutate({
-                                      dtId: dt.id,
-                                      linkId: link.id,
-                                    });
+                                    handleUnlinkRule(dt, link);
                                   }}
                                 >
                                   <IconTrash size={12} />
@@ -507,6 +631,7 @@ export default function DerivativeTypesPage() {
                           size="compact-xs"
                           color="atlantis"
                           leftSection={<IconPlus size={12} />}
+                          loading={linkRuleMutation.isPending && linkRuleMutation.variables?.dtId === dt.id}
                           onClick={(e) => {
                             e.stopPropagation();
                             setPickerForDt(dt);
@@ -533,7 +658,7 @@ export default function DerivativeTypesPage() {
                             variant="subtle"
                             size="sm"
                             color="red"
-                            onClick={() => setDeleteTarget(dt)}
+                            onClick={() => handleOpenDelete(dt)}
                           >
                             <IconTrash size={14} />
                           </ActionIcon>
@@ -551,10 +676,7 @@ export default function DerivativeTypesPage() {
       {/* Create Modal */}
       <Modal
         opened={createOpened}
-        onClose={() => {
-          closeCreate();
-          createForm.reset();
-        }}
+        onClose={handleCloseCreate}
         title="Add Derivative Type"
         size="lg"
         closeOnClickOutside={false}
@@ -563,23 +685,24 @@ export default function DerivativeTypesPage() {
           form={createForm}
           onSubmit={handleCreate}
           isPending={createMutation.isPending}
-          isError={createMutation.isError}
-          errorMessage={(createMutation.error as Error)?.message}
-          onCancel={() => {
-            closeCreate();
-            createForm.reset();
-          }}
+          errorMessage={
+            createMutation.isError
+              ? getApiErrorMessage(createMutation.error, 'Failed to create the derivative type.')
+              : undefined
+          }
+          onCancel={handleCloseCreate}
           submitLabel="Create Derivative Type"
           isCreate={true}
           derivativeTypes={derivativeTypes}
           builderOptions={builderOptions}
+          buildersError={buildersErrorMessage}
         />
       </Modal>
 
       {/* Edit Modal */}
       <Modal
         opened={!!editTarget}
-        onClose={() => setEditTarget(null)}
+        onClose={handleCloseEdit}
         title="Edit Derivative Type"
         size="lg"
         closeOnClickOutside={false}
@@ -588,35 +711,29 @@ export default function DerivativeTypesPage() {
           form={editForm}
           onSubmit={handleEdit}
           isPending={updateMutation.isPending}
-          isError={updateMutation.isError}
-          errorMessage={(updateMutation.error as Error)?.message}
-          onCancel={() => setEditTarget(null)}
+          errorMessage={
+            updateMutation.isError
+              ? getApiErrorMessage(updateMutation.error, 'Failed to save the derivative type.')
+              : undefined
+          }
+          onCancel={handleCloseEdit}
           submitLabel="Save Changes"
           isCreate={false}
           excludeId={editTarget?.id}
           derivativeTypes={derivativeTypes}
-          builderOptions={builderOptions}
+          builderOptions={editBuilderOptions}
+          buildersError={buildersErrorMessage}
+          savedBuilderId={editTarget?.builderId}
         />
       </Modal>
 
-      {/* Delete Confirmation Modal */}
       <DeleteConfirmModal
         target={deleteTarget}
         onClose={() => setDeleteTarget(null)}
         entityLabel="Derivative Type"
-        warning={
-          <Text size="sm">
-            All derivative values of this type on existing words will be lost.
-          </Text>
-        }
-        extraContent={
-          deleteTarget && deleteTarget.dependencies.length > 0 ? (
-            <Alert color="sunset" variant="light" title="Has dependencies">
-              Other derivative types depend on this one. Deleting it may cause errors in
-              their builders.
-            </Alert>
-          ) : null
-        }
+        projectId={projectId!}
+        warning="Words will no longer show values of this type. Deleting is refused while another derivative type, a rule or a builder reads it."
+        references={deleteDependents}
         mutation={deleteMutation}
         onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
       />
@@ -675,7 +792,7 @@ export default function DerivativeTypesPage() {
             </Text>
             {createAndLinkMutation.isError && (
               <Alert color="red" variant="light">
-                {(createAndLinkMutation.error as Error).message}
+                {getApiErrorMessage(createAndLinkMutation.error, 'Failed to create the rule.')}
               </Alert>
             )}
             <Group justify="flex-end" gap="sm">
