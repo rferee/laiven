@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify';
-import { eq, and, ilike, isNull, inArray, notExists, or } from 'drizzle-orm';
+import { eq, and, asc, ilike, isNull, inArray, notExists, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/connection.js';
-import { projects, projectMembers, users } from '../../db/schema/index.js';
+import { projects, projectMembers, users, words } from '../../db/schema/index.js';
 import { requireAuth, requireInstanceAdmin, requireProjectAccess } from '../../middleware/auth.js';
 import { conflict, isUniqueViolation, notFound } from '../../utils/errors.js';
 import type { Transaction } from '../../utils/project-scope.js';
@@ -54,6 +54,30 @@ async function assertKeepsProjectAdmin(tx: Transaction, projectId: string, userI
   }
 }
 
+/** Adds what the project cards show: live word count, and the last change to the project or a word. */
+async function withWordActivity<T extends { id: string; updatedAt: Date }>(rows: T[]) {
+  if (rows.length === 0) return [];
+
+  const stats = await db.select({
+    projectId: words.projectId,
+    wordCount: sql<number>`count(*) FILTER (WHERE ${words.deletedAt} IS NULL)`.mapWith(Number),
+    lastWordUpdate: sql<Date | null>`max(${words.updatedAt})`.mapWith(words.updatedAt),
+  })
+    .from(words)
+    .where(inArray(words.projectId, rows.map((row) => row.id)))
+    .groupBy(words.projectId);
+  const statsByProject = new Map(stats.map((row) => [row.projectId, row]));
+
+  return rows.map((row) => {
+    const { wordCount = 0, lastWordUpdate = null } = statsByProject.get(row.id) ?? {};
+    return {
+      ...row,
+      wordCount,
+      lastActivityAt: lastWordUpdate && lastWordUpdate > row.updatedAt ? lastWordUpdate : row.updatedAt,
+    };
+  });
+}
+
 export async function projectRoutes(app: FastifyInstance) {
   // List projects accessible to current user
   app.get('/api/v1/projects', {
@@ -64,9 +88,10 @@ export async function projectRoutes(app: FastifyInstance) {
       // Instance admins see all projects
       const allProjects = await db.select()
         .from(projects)
-        .where(isNull(projects.deletedAt));
+        .where(isNull(projects.deletedAt))
+        .orderBy(asc(sql`lower(${projects.name})`), asc(projects.id));
 
-      return { items: allProjects };
+      return { items: await withWordActivity(allProjects) };
     }
 
     // Regular users see only their projects
@@ -82,10 +107,12 @@ export async function projectRoutes(app: FastifyInstance) {
       .where(and(
         inArray(projects.id, projectIds),
         isNull(projects.deletedAt),
-      ));
+      ))
+      .orderBy(asc(sql`lower(${projects.name})`), asc(projects.id));
 
+    const withActivity = await withWordActivity(userProjects);
     return {
-      items: userProjects.map(p => ({
+      items: withActivity.map(p => ({
         ...p,
         role: memberships.find(m => m.projectId === p.id)?.role,
       })),
@@ -132,7 +159,7 @@ export async function projectRoutes(app: FastifyInstance) {
       throw notFound('Project not found');
     }
 
-    return project;
+    return { ...project, role: request.projectRole };
   });
 
   // Update project

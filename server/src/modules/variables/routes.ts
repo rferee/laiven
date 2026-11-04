@@ -127,7 +127,7 @@ export async function variableRoutes(app: FastifyInstance) {
     const values = body.items.map((item) => item.value);
     assertItemsFit(body.kind, body.dataType, values);
 
-    return configTransaction(projectId, async (tx) => {
+    const { result, resolvesReferences } = await configTransaction(projectId, async (tx) => {
       await assertNameFree(tx, projectId, body.name);
       const [variable] = await tx.insert(variables).values({
         projectId,
@@ -139,8 +139,15 @@ export async function variableRoutes(app: FastifyInstance) {
 
       const result = toApi(variable, await loadItems(tx, variable.id));
       await createVersion('variable', variable.id, request.userId!, { ...result }, 'created', tx);
-      return result;
+      return {
+        result,
+        // Graphs may be saved reading a name that doesn't exist yet. They read it now.
+        resolvesReferences: (await findGraphReferences(tx, projectId, variableRef(body.name))).length > 0,
+      };
     });
+
+    if (!resolvesReferences) return result;
+    return { ...result, regeneration: await afterConfigChange(request, projectId) };
   });
 
   // Get variable with items
@@ -175,8 +182,11 @@ export async function variableRoutes(app: FastifyInstance) {
 
       if (contentChanged) assertItemsFit(nextKind, nextType, nextValues);
 
+      let resolvesReferences = false;
       if (nextName !== existing.name) {
         await assertNameFree(tx, projectId, nextName);
+        // Graphs already reading the new name read nothing until now, so their results change.
+        resolvesReferences = (await findGraphReferences(tx, projectId, variableRef(nextName))).length > 0;
         await renameVariableReferences(tx, projectId, existing.name, nextName, request.userId!);
       }
 
@@ -195,8 +205,8 @@ export async function variableRoutes(app: FastifyInstance) {
 
       return {
         result: full,
-        affectsGeneration: contentChanged
-          && (await findGraphReferences(tx, projectId, variableRef(nextName))).length > 0,
+        affectsGeneration: resolvesReferences || (contentChanged
+          && (await findGraphReferences(tx, projectId, variableRef(nextName))).length > 0),
       };
     });
 

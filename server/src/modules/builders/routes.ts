@@ -8,15 +8,15 @@ import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { DbExecutor } from '../../utils/project-scope.js';
 import { projectParams } from '../../utils/validation.js';
 import {
-  afterConfigChange, assertNotReferenced, buildTestContext, checkGraphForSave, configName, configTransaction,
-  entityParams, graphTestBody,
+  afterConfigChange, assertNotReferenced, assertUnchangedSince, buildTestContext, checkGraphForSave, configName,
+  configTransaction, entityParams, expectedUpdatedAt, graphTestBody,
 } from '../config/service.js';
 import { executeBuilder } from '../node-engine/index.js';
 import type { NodeGraph } from '../node-engine/types.js';
 import { createVersion, getVersionHistory } from '../versioning/service.js';
 
 const createBody = z.object({ name: configName(), graph: z.unknown() });
-const updateBody = z.object({ name: configName().optional(), graph: z.unknown() });
+const updateBody = z.object({ name: configName().optional(), graph: z.unknown(), expectedUpdatedAt });
 
 function typesUsingBuilder(executor: DbExecutor, projectId: string, builderId: string) {
   return executor.select({ id: derivativeTypes.id, name: derivativeTypes.name })
@@ -81,7 +81,8 @@ export async function builderRoutes(app: FastifyInstance) {
     const graphSubmitted = body.graph !== undefined;
 
     const { result, inUse } = await configTransaction(projectId, async (tx) => {
-      await loadProjectEntity(builders, projectId, id, 'Builder', { executor: tx });
+      const existing = await loadProjectEntity(builders, projectId, id, 'Builder', { executor: tx });
+      assertUnchangedSince(existing.updatedAt, body.expectedUpdatedAt, 'builder');
 
       const setValues: Partial<typeof builders.$inferInsert> = { updatedAt: new Date() };
       if (body.name !== undefined) setValues.name = body.name;
@@ -131,7 +132,7 @@ export async function builderRoutes(app: FastifyInstance) {
     const { projectId, id } = entityParams.parse(request.params);
     const input = graphTestBody.parse(request.body ?? {});
     const builder = await loadProjectEntity(builders, projectId, id, 'Builder');
-    return executeBuilder(builder.graph as NodeGraph, await buildTestContext(projectId, input));
+    return executeBuilder((input.graph ?? builder.graph) as NodeGraph, await buildTestContext(projectId, input));
   });
 
   // Version history. Also readable once the builder is deleted.

@@ -13,8 +13,8 @@ import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { Transaction } from '../../utils/project-scope.js';
 import { projectParams } from '../../utils/validation.js';
 import {
-  afterConfigChange, assertUsableAsRequiredWordRule, buildTestContext, checkGraphForSave, configName,
-  configTransaction, entityParams, graphTestBody,
+  afterConfigChange, assertUnchangedSince, assertUsableAsRequiredWordRule, buildTestContext, checkGraphForSave, configName,
+  configTransaction, entityParams, expectedUpdatedAt, graphTestBody,
 } from '../config/service.js';
 import { loadFullDerivativeType } from '../derivatives/routes.js';
 import { executeRule } from '../node-engine/index.js';
@@ -35,6 +35,7 @@ const updateBody = z.object({
   description: description.nullish(),
   enabled: z.boolean().optional(),
   graph: z.unknown(),
+  expectedUpdatedAt,
 });
 
 /** Collect usage info for a set of rules (word rule? which derivative
@@ -191,6 +192,7 @@ export async function ruleRoutes(app: FastifyInstance) {
 
     const { result, affectsGeneration } = await configTransaction(projectId, async (tx) => {
       const existing = await loadProjectEntity(rules, projectId, id, 'Rule', { executor: tx });
+      assertUnchangedSince(existing.updatedAt, body.expectedUpdatedAt, 'rule');
       const graphSubmitted = body.graph !== undefined;
       const checked = graphSubmitted ? await checkGraphForSave(tx, projectId, body.graph, 'rule') : undefined;
 
@@ -268,7 +270,7 @@ export async function ruleRoutes(app: FastifyInstance) {
     const { projectId, id } = entityParams.parse(request.params);
     const input = graphTestBody.parse(request.body ?? {});
     const rule = await loadProjectEntity(rules, projectId, id, 'Rule');
-    return executeRule(rule.graph as NodeGraph, await buildTestContext(projectId, input));
+    return executeRule((input.graph ?? rule.graph) as NodeGraph, await buildTestContext(projectId, input));
   });
 
   // Version history. Also readable once the rule is deleted.

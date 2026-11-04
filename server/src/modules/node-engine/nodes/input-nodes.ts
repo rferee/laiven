@@ -1,5 +1,5 @@
 import type { NodeDefinition, VariableContext } from '../types.js';
-import { normalizeValue, ownGet, readNumber } from '../coerce.js';
+import { normalizeValue, ownGet, readNumber, referenceName } from '../coerce.js';
 
 // Variable items are stored as text, so they take their declared type here.
 function parseVariableItem(item: unknown, variable: VariableContext, name: string): unknown {
@@ -30,7 +30,7 @@ const inputNodes: NodeDefinition[] = [
     outputs: [{ id: 'output', label: 'Value', type: 'any' }],
     configFields: [{ key: 'attributeIdentifier', label: 'Attribute', type: 'attribute' }],
     execute: (node, _inputs, context) => {
-      const identifier = node.data.attributeIdentifier as string;
+      const identifier = referenceName(node.data.attributeIdentifier);
       return { output: normalizeValue(ownGet(context.attributeValues, identifier) ?? null) };
     },
   },
@@ -45,7 +45,7 @@ const inputNodes: NodeDefinition[] = [
     outputs: [{ id: 'output', label: 'Value', type: 'string' }],
     configFields: [{ key: 'derivativeIdentifier', label: 'Derivative', type: 'text' }],
     execute: (node, _inputs, context) => {
-      const identifier = node.data.derivativeIdentifier as string;
+      const identifier = referenceName(node.data.derivativeIdentifier);
       return { output: normalizeValue(ownGet(context.derivativeValues, identifier) ?? null) };
     },
   },
@@ -58,16 +58,8 @@ const inputNodes: NodeDefinition[] = [
       'A hardcoded constant that you configure directly on the node. Use it when you need a fixed string, number, or boolean to feed into a downstream comparison or transform — for example, the suffix "ed" or the number 3.',
     inputs: [],
     outputs: [{ id: 'output', label: 'Value', type: 'any' }],
-    configFields: [
-      {
-        key: 'valueType',
-        label: 'Type',
-        type: 'select',
-        options: ['string', 'integer', 'boolean'],
-        description: 'How the value should be interpreted.',
-      },
-      { key: 'value', label: 'Value', type: 'literal' },
-    ],
+    // The literal field edits valueType along with the value, so the two stay consistent.
+    configFields: [{ key: 'value', label: 'Value', type: 'literal', options: ['string', 'integer', 'boolean'], default: '' }],
     execute: (node) => {
       const valueType = node.data.valueType as string | undefined;
       const raw = node.data.value;
@@ -99,9 +91,9 @@ const inputNodes: NodeDefinition[] = [
     outputs: [{ id: 'output', label: 'Value', type: 'any' }],
     configFields: [{ key: 'variableName', label: 'Variable', type: 'variable' }],
     execute: (node, _inputs, context) => {
-      const name = node.data.variableName as string;
+      const name = referenceName(node.data.variableName);
       const variable = ownGet(context.variables, name);
-      if (!variable) return { output: null };
+      if (!variable || name === undefined) return { output: null };
       // Constants return the single value; arrays return the list
       if (variable.kind === 'constant') {
         return { output: parseVariableItem(variable.items[0] ?? null, variable, name) };

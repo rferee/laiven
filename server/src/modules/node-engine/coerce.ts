@@ -82,9 +82,18 @@ export function readCount(value: unknown, label: string): number {
   return number;
 }
 
+/**
+ * The name a node's reference field reads, or undefined when none is selected. Saves
+ * only accept text, but stored graphs can hold other JSON, which is read by its text
+ * form. Execution, reference checks and renames all go through this, so they agree.
+ */
+export function referenceName(value: unknown): string | undefined {
+  return value === null || value === undefined ? undefined : String(value);
+}
+
 /** Looks up a key without reaching inherited properties such as "constructor". */
-export function ownGet<T>(record: Record<string, T> | null | undefined, key: string): T | undefined {
-  if (record === null || typeof record !== 'object') return undefined;
+export function ownGet<T>(record: Record<string, T> | null | undefined, key: string | undefined): T | undefined {
+  if (record === null || typeof record !== 'object' || key === undefined) return undefined;
   return Object.hasOwn(record, key) ? record[key] : undefined;
 }
 

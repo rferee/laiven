@@ -14,81 +14,84 @@ LANGUAGE sql AS $$
 	FROM jsonb_array_elements(graph->'nodes') WITH ORDINALITY AS nodes(n, position)
 $$;
 --> statement-breakpoint
--- Attributes with a non-Latin name got an empty identifier. Graphs reading '' keep
--- reading the oldest of them, the same attribute a fresh identifier now names.
-WITH targets AS (
-	SELECT DISTINCT ON (project_id) project_id, 'attr_' || left(replace(id::text, '-', ''), 8) AS identifier
-	FROM "attributes"
-	WHERE identifier = '' AND deleted_at IS NULL
-	ORDER BY project_id, created_at, id
-)
-UPDATE "rules" g SET graph = pg_temp.laiven_rewrite_empty_ref(g.graph, 'attribute_input', 'attributeIdentifier', t.identifier)
-FROM targets t
-WHERE g.project_id = t.project_id
-	AND g.graph->'nodes' @> '[{"type":"attribute_input","data":{"attributeIdentifier":""}}]'::jsonb;
+-- The key a row is renamed to: its stem and its own id, numbered further if some other
+-- live row of the project already holds that. Renames made earlier in this run are
+-- visible here, so two rows can't be given the same key.
+CREATE FUNCTION pg_temp.laiven_free_key(table_name text, key_column text, project uuid, row_id uuid, stem text, open_text text, close_text text) RETURNS text
+LANGUAGE plpgsql AS $$
+DECLARE
+	tag text := left(replace(row_id::text, '-', ''), 8);
+	attempt integer := 0;
+	candidate text;
+	taken boolean;
+BEGIN
+	LOOP
+		candidate := stem || open_text || tag || CASE WHEN attempt > 0 THEN '-' || attempt ELSE '' END || close_text;
+		EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I WHERE project_id = $1 AND deleted_at IS NULL AND %I = $2)', table_name, key_column)
+			INTO taken USING project, candidate;
+		IF NOT taken THEN
+			RETURN candidate;
+		END IF;
+		attempt := attempt + 1;
+	END LOOP;
+END
+$$;
 --> statement-breakpoint
-WITH targets AS (
-	SELECT DISTINCT ON (project_id) project_id, 'attr_' || left(replace(id::text, '-', ''), 8) AS identifier
-	FROM "attributes"
-	WHERE identifier = '' AND deleted_at IS NULL
-	ORDER BY project_id, created_at, id
-)
-UPDATE "builders" g SET graph = pg_temp.laiven_rewrite_empty_ref(g.graph, 'attribute_input', 'attributeIdentifier', t.identifier)
-FROM targets t
-WHERE g.project_id = t.project_id
-	AND g.graph->'nodes' @> '[{"type":"attribute_input","data":{"attributeIdentifier":""}}]'::jsonb;
+-- Repairs one table's keys among live rows.
+-- Duplicates: the oldest keeps its key and graphs keep pointing at it. Later rows are
+-- renamed. A graph could have read any of them before and now reads the oldest, so its
+-- project regenerates (a pass writes nothing where the result turns out the same).
+-- Empty keys, where empty_stem is given: every row is renamed, and graphs reading '' keep
+-- reading the oldest, the same row a fresh key now names. With a single such row nothing
+-- changes for a graph, so that alone needs no regeneration.
+CREATE FUNCTION pg_temp.laiven_repair_keys(table_name text, key_column text, empty_stem text, open_text text, close_text text, node_type text, data_key text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+	entry record;
+	replacement text;
+	empty_reference jsonb;
+BEGIN
+	FOR entry IN EXECUTE format($query$
+		SELECT id, project_id, key, position FROM (
+			SELECT id, project_id, created_at, %1$I AS key,
+				row_number() OVER (PARTITION BY project_id, %1$I ORDER BY created_at, id) AS position
+			FROM %2$I WHERE deleted_at IS NULL
+		) ranked
+		WHERE position > 1 OR (key = '' AND %3$L IS NOT NULL)
+		ORDER BY project_id, created_at, id
+	$query$, key_column, table_name, empty_stem)
+	LOOP
+		replacement := pg_temp.laiven_free_key(
+			table_name, key_column, entry.project_id, entry.id,
+			CASE WHEN entry.key = '' AND empty_stem IS NOT NULL THEN empty_stem ELSE left(entry.key, 240) END,
+			open_text, close_text
+		);
+		EXECUTE format('UPDATE %I SET %I = $1 WHERE id = $2', table_name, key_column) USING replacement, entry.id;
+
+		IF entry.key = '' AND entry.position = 1 THEN
+			empty_reference := jsonb_build_array(jsonb_build_object('type', node_type, 'data', jsonb_build_object(data_key, '')));
+			UPDATE "rules" g SET graph = pg_temp.laiven_rewrite_empty_ref(g.graph, node_type, data_key, replacement)
+			WHERE g.project_id = entry.project_id AND g.graph->'nodes' @> empty_reference;
+			UPDATE "builders" g SET graph = pg_temp.laiven_rewrite_empty_ref(g.graph, node_type, data_key, replacement)
+			WHERE g.project_id = entry.project_id AND g.graph->'nodes' @> empty_reference;
+		END IF;
+
+		IF entry.position > 1 THEN
+			INSERT INTO "project_regeneration" ("project_id", "requested_generation")
+			VALUES (entry.project_id, 1)
+			ON CONFLICT ("project_id") DO NOTHING;
+		END IF;
+	END LOOP;
+END
+$$;
 --> statement-breakpoint
-UPDATE "attributes" SET identifier = 'attr_' || left(replace(id::text, '-', ''), 8)
-WHERE identifier = '' AND deleted_at IS NULL;
+-- Attributes with a non-Latin name got an empty identifier.
+SELECT pg_temp.laiven_repair_keys('attributes', 'identifier', 'attr', '_', '', 'attribute_input', 'attributeIdentifier');
 --> statement-breakpoint
--- The same for derivative types, whose identifier could be saved empty.
-WITH targets AS (
-	SELECT DISTINCT ON (project_id) project_id, 'derivative_' || left(replace(id::text, '-', ''), 8) AS identifier
-	FROM "derivative_types"
-	WHERE identifier = '' AND deleted_at IS NULL
-	ORDER BY project_id, created_at, id
-)
-UPDATE "rules" g SET graph = pg_temp.laiven_rewrite_empty_ref(g.graph, 'derivative_input', 'derivativeIdentifier', t.identifier)
-FROM targets t
-WHERE g.project_id = t.project_id
-	AND g.graph->'nodes' @> '[{"type":"derivative_input","data":{"derivativeIdentifier":""}}]'::jsonb;
+-- Derivative types could be saved with an empty identifier.
+SELECT pg_temp.laiven_repair_keys('derivative_types', 'identifier', 'derivative', '_', '', 'derivative_input', 'derivativeIdentifier');
 --> statement-breakpoint
-WITH targets AS (
-	SELECT DISTINCT ON (project_id) project_id, 'derivative_' || left(replace(id::text, '-', ''), 8) AS identifier
-	FROM "derivative_types"
-	WHERE identifier = '' AND deleted_at IS NULL
-	ORDER BY project_id, created_at, id
-)
-UPDATE "builders" g SET graph = pg_temp.laiven_rewrite_empty_ref(g.graph, 'derivative_input', 'derivativeIdentifier', t.identifier)
-FROM targets t
-WHERE g.project_id = t.project_id
-	AND g.graph->'nodes' @> '[{"type":"derivative_input","data":{"derivativeIdentifier":""}}]'::jsonb;
---> statement-breakpoint
-UPDATE "derivative_types" SET identifier = 'derivative_' || left(replace(id::text, '-', ''), 8)
-WHERE identifier = '' AND deleted_at IS NULL;
---> statement-breakpoint
--- Duplicates: the oldest keeps its key, graphs keep pointing at it, later rows get a
--- suffix from their own id. Which duplicate a graph read before was arbitrary.
-UPDATE "attributes" a SET identifier = left(a.identifier, 240) || '_' || left(replace(a.id::text, '-', ''), 8)
-FROM (
-	SELECT id, row_number() OVER (PARTITION BY project_id, identifier ORDER BY created_at, id) AS position
-	FROM "attributes" WHERE deleted_at IS NULL
-) ranked
-WHERE a.id = ranked.id AND ranked.position > 1;
---> statement-breakpoint
-UPDATE "derivative_types" d SET identifier = left(d.identifier, 240) || '_' || left(replace(d.id::text, '-', ''), 8)
-FROM (
-	SELECT id, row_number() OVER (PARTITION BY project_id, identifier ORDER BY created_at, id) AS position
-	FROM "derivative_types" WHERE deleted_at IS NULL
-) ranked
-WHERE d.id = ranked.id AND ranked.position > 1;
---> statement-breakpoint
-UPDATE "variables" v SET name = left(v.name, 240) || ' (' || left(replace(v.id::text, '-', ''), 8) || ')'
-FROM (
-	SELECT id, row_number() OVER (PARTITION BY project_id, name ORDER BY created_at, id) AS position
-	FROM "variables" WHERE deleted_at IS NULL
-) ranked
-WHERE v.id = ranked.id AND ranked.position > 1;
+SELECT pg_temp.laiven_repair_keys('variables', 'name', NULL, ' (', ')', NULL, NULL);
 --> statement-breakpoint
 -- Links to deleted rules did nothing, and links and dependencies across projects could
 -- be made by the routes that used to skip the project check. Nothing reads any of them.

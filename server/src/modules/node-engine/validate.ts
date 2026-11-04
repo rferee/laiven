@@ -32,6 +32,17 @@ function isId(value: unknown): value is string {
   return typeof value === 'string' && value !== '';
 }
 
+/**
+ * What a return node's executor needs to give a result. A return (rule) reads its Pass
+ * input or a constant `pass` in its data. Its Message input alone is not enough.
+ */
+function terminalCanAnswer(node: GraphNode, edges: GraphEdge[]): boolean {
+  if (node.type === 'return_rule') {
+    return edges.some(edge => edge.targetHandle === 'pass') || typeof node.data.pass === 'boolean';
+  }
+  return edges.length > 0;
+}
+
 /** The checks both saving and running need. Works on untrusted JSON and never throws. */
 export function analyzeGraph(graph: unknown): GraphAnalysis {
   const fail = (issue: GraphIssue): GraphAnalysis => ({ ok: false, issues: [issue] });
@@ -114,7 +125,7 @@ export function validateGraph(graph: unknown, options: { kind?: 'rule' | 'builde
   const errors: GraphIssue[] = [];
   const warnings: GraphIssue[] = [];
   const { nodes, incoming } = analysis.graph;
-  let wiredTerminals = 0;
+  let answeringTerminals = 0;
 
   for (const node of nodes.values()) {
     const definition = getNodeDefinition(node.type);
@@ -164,8 +175,14 @@ export function validateGraph(graph: unknown, options: { kind?: 'rule' | 'builde
           nodeId: node.id,
         });
       }
-      if (edges.length > 0) {
-        wiredTerminals++;
+      if (terminalCanAnswer(node, edges)) {
+        answeringTerminals++;
+      } else if (edges.length > 0) {
+        warnings.push({
+          code: 'unwired_pass',
+          message: `${definition.label} has no Pass connection, so the rule reports an error when this node runs`,
+          nodeId: node.id,
+        });
       } else {
         warnings.push({
           code: 'unwired_terminal',
@@ -176,7 +193,7 @@ export function validateGraph(graph: unknown, options: { kind?: 'rule' | 'builde
     }
   }
 
-  if (options.kind && wiredTerminals === 0) {
+  if (options.kind && answeringTerminals === 0) {
     warnings.push({ code: 'missing_terminal', message: `No connected return node: this ${options.kind} cannot produce a result` });
   }
 

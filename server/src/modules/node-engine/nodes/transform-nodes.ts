@@ -124,6 +124,8 @@ const transformNodes: NodeDefinition[] = [
         label: 'Flags',
         type: 'text',
         description: 'Never set means g (replace every match). Flags without g, including a cleared field, replace only the first match.',
+        default: 'g',
+        unsetLabel: 'g',
       },
     ],
     execute: (node, inputs, _context, runtime) => {
@@ -147,8 +149,8 @@ const transformNodes: NodeDefinition[] = [
     ],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [
-      { key: 'start', label: 'Start', type: 'number' },
-      { key: 'end', label: 'End', type: 'number' },
+      { key: 'start', label: 'Start', type: 'number', default: 0 },
+      { key: 'end', label: 'End', type: 'number', unsetLabel: 'End of the input' },
     ],
     execute: (node, inputs) => {
       const start = readCount(inputs.start ?? node.data.start, 'Start');

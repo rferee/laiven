@@ -8,11 +8,13 @@ import {
 } from '../../db/schema/index.js';
 import type { NodeGraph } from '../../db/schema/index.js';
 import { executeRule, executeBuilder } from '../node-engine/index.js';
+import { referenceName } from '../node-engine/coerce.js';
 import type { ExecutionContext } from '../node-engine/types.js';
 import { createVersion } from '../versioning/service.js';
 import type { ChangeType } from '../versioning/service.js';
 import { notFound } from '../../utils/errors.js';
 import { isUuid } from '../../utils/validation.js';
+import { lockProjectConfig } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
 
 export { regenerateProjectDerivatives, getRegenerationStatus } from './regeneration.js';
@@ -667,6 +669,21 @@ export async function getInapplicableOverrides(executor: DbExecutor, projectId: 
 // ──────────────────────────────────────────────
 
 /**
+ * The transaction of a word write, or anything else that acts on what generation reads.
+ * Holds the project's configuration still until commit and lets other word writes run
+ * (see `lockProjectConfig`): the attributes, graphs and variables it loads are one
+ * consistent view, and a configuration change can't overlook this write. A change
+ * committed before this starts is visible to it. One that comes later waits for it, so
+ * the regeneration that change requests finds the word committed.
+ */
+export function wordTransaction<T>(projectId: string, work: (tx: Transaction) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    await lockProjectConfig(tx, projectId, 'shared');
+    return work(tx);
+  });
+}
+
+/**
  * Locks a live word of this project until the transaction ends, or throws 404. Every
  * write to a word's attributes, derivatives or versions starts here, cascade batches
  * included, so state read after this call can't be overwritten by a concurrent writer.
@@ -754,8 +771,9 @@ export interface GenerationConfig {
 function derivativesReadBy(graph: NodeGraph): string[] {
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
   return nodes
-    .filter((node) => node?.type === 'derivative_input' && typeof node.data?.derivativeIdentifier === 'string')
-    .map((node) => node.data.derivativeIdentifier as string);
+    .filter((node) => node?.type === 'derivative_input')
+    .map((node) => referenceName(node.data?.derivativeIdentifier))
+    .filter((identifier): identifier is string => identifier !== undefined);
 }
 
 export async function loadGenerationConfig(executor: DbExecutor, projectId: string): Promise<GenerationConfig> {

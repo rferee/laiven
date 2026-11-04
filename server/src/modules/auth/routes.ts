@@ -5,7 +5,7 @@ import { db } from '../../db/connection.js';
 import { users, apiKeys, projects, projectMembers } from '../../db/schema/index.js';
 import { establishSession, requireAuth, requireSession, SESSION_COOKIE_NAME } from '../../middleware/auth.js';
 import { generateApiKey } from '../../utils/api-key.js';
-import { badRequest, forbidden, notFound, unauthorized } from '../../utils/errors.js';
+import { ApiError, badRequest, forbidden, notFound, unauthorized } from '../../utils/errors.js';
 import { hashPassword, passwordSchema, verifyPassword } from '../../utils/password.js';
 import { credentialRateLimit, interactiveRateLimit } from '../../utils/rate-limit.js';
 import { emailSchema, normalizeEmail, toPublicUser } from '../../utils/users.js';
@@ -161,7 +161,7 @@ export async function authRoutes(app: FastifyInstance) {
       throw badRequest('Current password is required to set a new one');
     }
     if (!await verifyPassword(body.currentPassword, user.passwordHash)) {
-      throw badRequest('Current password is incorrect');
+      throw new ApiError(400, 'Current password is incorrect', 'INVALID_CURRENT_PASSWORD');
     }
     setValues.passwordHash = await hashPassword(body.newPassword);
 

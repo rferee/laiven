@@ -15,7 +15,7 @@ import {
   generateDerivatives, getInapplicableOverrides, getRegenerationStatus,
   getWordDerivativesResponse, getWordRelationsResponse, loadEnrichedWords, loadProjectAttributes,
   loadWordValues, lockProjectWord, lockUniqueValues, normalizeAttributeValues, normalizeText,
-  recordWordVersion, runWordValidation, saveAttributeValues,
+  recordWordVersion, runWordValidation, saveAttributeValues, wordTransaction,
 } from './service.js';
 import type { Attribute, ValidationResult } from './service.js';
 
@@ -248,7 +248,7 @@ export async function wordRoutes(app: FastifyInstance) {
     const { projectId } = projectParams.parse(request.params);
     const body = createBody.parse(request.body);
 
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await wordTransaction(projectId, async (tx) => {
       const attrs = await loadProjectAttributes(projectId, tx);
       await lockUniqueValues(tx, attrs, normalizeAttributeValues(attrs, body.attributeValues).values);
       const validation = await runWordValidation(projectId, body.attributeValues, { executor: tx, attrs });
@@ -303,7 +303,7 @@ export async function wordRoutes(app: FastifyInstance) {
     const { projectId, id } = wordParams.parse(request.params);
     const body = updateBody.parse(request.body);
 
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await wordTransaction(projectId, async (tx) => {
       const current = await lockProjectWord(tx, projectId, id);
       if (body.expectedRevision !== undefined && body.expectedRevision !== current.revision) {
         throw new ApiError(409, 'This word was changed by someone else. Reload it and apply your edit again.', 'WORD_CHANGED');
@@ -348,7 +348,7 @@ export async function wordRoutes(app: FastifyInstance) {
   }, async (request) => {
     const { projectId, id } = wordParams.parse(request.params);
 
-    await db.transaction(async (tx) => {
+    await wordTransaction(projectId, async (tx) => {
       await lockProjectWord(tx, projectId, id);
       await tx.update(words).set({ deletedAt: new Date(), updatedAt: new Date() }).where(eq(words.id, id));
       await recordWordVersion(tx, projectId, id, request.userId!, 'deleted');
@@ -375,7 +375,7 @@ export async function wordRoutes(app: FastifyInstance) {
     const { projectId, id, derivativeTypeId } = derivativeParams.parse(request.params);
     const value = normalizeText(derivativeBody.parse(request.body).value);
 
-    return db.transaction(async (tx) => {
+    return wordTransaction(projectId, async (tx) => {
       await lockProjectWord(tx, projectId, id);
       await loadProjectEntity(derivativeTypes, projectId, derivativeTypeId, 'Derivative type', { executor: tx });
 
@@ -409,7 +409,7 @@ export async function wordRoutes(app: FastifyInstance) {
   }, async (request) => {
     const { projectId, id, derivativeTypeId } = derivativeParams.parse(request.params);
 
-    return db.transaction(async (tx) => {
+    return wordTransaction(projectId, async (tx) => {
       await lockProjectWord(tx, projectId, id);
       await loadProjectEntity(derivativeTypes, projectId, derivativeTypeId, 'Derivative type', { executor: tx });
 
@@ -464,7 +464,7 @@ export async function wordRoutes(app: FastifyInstance) {
   }, async (request, reply) => {
     const { projectId, id, versionId } = versionParams.parse(request.params);
 
-    const outcome = await db.transaction(async (tx) => {
+    const outcome = await wordTransaction(projectId, async (tx) => {
       await lockProjectWord(tx, projectId, id);
 
       const version = await getVersionById('word', id, versionId, tx);

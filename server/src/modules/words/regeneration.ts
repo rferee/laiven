@@ -7,9 +7,9 @@ import { pgErrorCode } from '../../utils/errors.js';
 import { createWordCascadeVersions } from '../versioning/service.js';
 import {
   applyDerivativeChanges, composeWordSnapshot, computeWordDerivatives, loadGenerationConfig,
-  loadProjectAttributes, loadStoredDerivatives, loadWordValues,
+  loadProjectAttributes, loadStoredDerivatives, loadWordValues, wordTransaction,
 } from './service.js';
-import type { Attribute, DerivativeIssue, GenerationConfig } from './service.js';
+import type { DerivativeIssue, GenerationConfig } from './service.js';
 
 /** How long the caller's request waits for a run before the run carries on without it. */
 export const DEFAULT_REGENERATION_WAIT_MS = 15_000;
@@ -87,10 +87,12 @@ type BatchOutcome = 'continue' | 'restart' | 'finished';
  * saves the new position, so a crash repeats at most uncommitted work. Word rows are
  * locked before anything about them is read, the same lock every word write takes: a
  * manual override either committed before this read and is seen, or waits and lands
- * on top of what this batch wrote.
+ * on top of what this batch wrote. Attributes are read here, under the configuration
+ * lock, because attribute changes don't restart a run and their type decides which
+ * column holds a value.
  */
-async function runBatch(projectId: string, config: GenerationConfig, attrs: Attribute[]): Promise<BatchOutcome> {
-  return db.transaction(async (tx) => {
+async function runBatch(projectId: string, config: GenerationConfig): Promise<BatchOutcome> {
+  return wordTransaction(projectId, async (tx) => {
     const [state] = await tx.select().from(projectRegeneration)
       .where(eq(projectRegeneration.projectId, projectId));
     if (!state || state.leaseOwner !== instanceId) throw new LostLeaseError();
@@ -140,6 +142,7 @@ async function runBatch(projectId: string, config: GenerationConfig, attrs: Attr
     }
 
     const ids = batch.map((word) => word.id);
+    const attrs = await loadProjectAttributes(projectId, tx);
     const [values, stored] = await Promise.all([
       loadWordValues(tx, projectId, attrs, ids),
       loadStoredDerivatives(tx, ids),
@@ -200,10 +203,10 @@ async function runBatch(projectId: string, config: GenerationConfig, attrs: Attr
   });
 }
 
-async function runBatchWithRetry(projectId: string, config: GenerationConfig, attrs: Attribute[]) {
+async function runBatchWithRetry(projectId: string, config: GenerationConfig) {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await runBatch(projectId, config, attrs);
+      return await runBatch(projectId, config);
     } catch (err) {
       const code = pgErrorCode(err);
       if ((code !== '40P01' && code !== '40001') || attempt >= MAX_ATTEMPTS_PER_BATCH) throw err;
@@ -221,19 +224,18 @@ async function run(projectId: string): Promise<void> {
   try {
     if (!await claimLease(projectId)) return;
 
-    let loaded: { config: GenerationConfig; attrs: Attribute[] } | null = null;
+    let config: GenerationConfig | null = null;
     for (;;) {
       if (stopping) {
         await releaseLease(projectId, null);
         return;
       }
-      loaded ??= {
-        config: await loadGenerationConfig(db, projectId),
-        attrs: await loadProjectAttributes(projectId),
-      };
-      const outcome = await runBatchWithRetry(projectId, loaded.config, loaded.attrs);
+      // One view of graphs and variables. A later rename leaves it consistent, with the
+      // same results, and any change that alters results restarts the pass.
+      config ??= await wordTransaction(projectId, (tx) => loadGenerationConfig(tx, projectId));
+      const outcome = await runBatchWithRetry(projectId, config);
       if (outcome === 'finished') break;
-      if (outcome === 'restart') loaded = null;
+      if (outcome === 'restart') config = null;
     }
 
     const [state] = await db.select().from(projectRegeneration).where(eq(projectRegeneration.projectId, projectId));

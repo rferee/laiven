@@ -14,7 +14,7 @@ import type {
 import { getNodeDefinition } from './registry.js';
 import { analyzeGraph } from './validate.js';
 import { RegexTimeoutError } from './safe-regex.js';
-import { toBool } from './coerce.js';
+import { referenceName, toBool } from './coerce.js';
 import {
   MAX_EXECUTION_MS,
   MAX_STRING_LENGTH,
@@ -256,8 +256,8 @@ function touchedAttributes(graph: NodeGraph, trace: TraceStep[]): string[] {
   const seen = new Set<string>();
   for (const step of trace) {
     if (step.status !== 'success' || step.nodeType !== 'attribute_input') continue;
-    const identifier = nodes.get(step.nodeId)?.data?.attributeIdentifier;
-    if (typeof identifier === 'string' && identifier !== '') seen.add(identifier);
+    const identifier = referenceName(nodes.get(step.nodeId)?.data?.attributeIdentifier);
+    if (identifier) seen.add(identifier);
   }
   return [...seen];
 }

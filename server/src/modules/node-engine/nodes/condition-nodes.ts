@@ -111,6 +111,8 @@ const conditionNodes: NodeDefinition[] = [
         label: 'Operator',
         type: 'select',
         options: ['equals', 'not_equals', 'greater_than', 'less_than', 'greater_or_equal', 'less_or_equal'],
+        default: 'equals',
+        unsetLabel: 'equals',
       },
       {
         key: 'value',

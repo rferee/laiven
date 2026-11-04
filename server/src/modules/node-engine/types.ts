@@ -137,6 +137,10 @@ export interface ConfigField {
   type: 'text' | 'number' | 'boolean' | 'select' | 'map' | 'attribute' | 'variable' | 'regex' | 'literal';
   options?: string[];
   description?: string;
+  /** Value a new node starts with. Stored graphs are never filled in with it. */
+  default?: string | number | boolean;
+  /** What a field that was never set means to the engine, as shown in the inspector. */
+  unsetLabel?: string;
 }
 
 /** Self-contained definition of a node type: metadata + executor.
@@ -170,6 +174,8 @@ export type GraphIssueCode =
   | 'invalid_regex'
   | 'missing_terminal'
   | 'unwired_terminal'
+  | 'unwired_pass'
+  | 'invalid_reference'
   | 'terminal_mismatch';
 
 export interface GraphIssue {
