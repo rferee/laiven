@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { getApiErrorStatus } from '@/utils/errors';
 
 export interface User {
   id: string;
@@ -66,6 +67,25 @@ export async function getMe(): Promise<User> {
     throw new Error('Unexpected response from /auth/me');
   }
   return data;
+}
+
+export const SESSION_COOKIE_HELP =
+  'This browser did not keep the session cookie, so you are not signed in. Open Laiven over HTTPS. '
+  + 'Behind a proxy, the proxy must send X-Forwarded-Proto and the server needs TRUST_PROXY. '
+  + 'On a trusted HTTP-only network, set COOKIE_SECURE=false on the server.';
+
+/**
+ * Call after a sign-in succeeds, before recording it. A secure cookie over plain HTTP
+ * never reaches the browser, and the sign-in response looks the same. Any answer but
+ * 401 says nothing about the cookie, so only a 401 is false.
+ */
+export async function isSessionCookieKept(): Promise<boolean> {
+  try {
+    await getMe();
+    return true;
+  } catch (err) {
+    return getApiErrorStatus(err) !== 401;
+  }
 }
 
 export async function getApiKeys(): Promise<ApiKey[]> {

@@ -30,6 +30,7 @@ export default function RevealApiKeyModal({ apiKey, onClose }: RevealApiKeyModal
       size="lg"
       centered
       closeOnClickOutside={false}
+      closeOnEscape={false}
       withCloseButton={false}
     >
       {apiKey && (

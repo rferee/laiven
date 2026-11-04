@@ -15,13 +15,17 @@ import { isRoleAbove, projectRoleLabel } from '@/utils/roles';
 import CreateApiKeyModal from './CreateApiKeyModal';
 import RevealApiKeyModal from './RevealApiKeyModal';
 
-function ScopeCell({ apiKey, projects }: { apiKey: ApiKey; projects: Project[] }) {
+function ScopeCell({ apiKey, projects }: { apiKey: ApiKey; projects?: Project[] }) {
   if (!apiKey.projectId) {
     return (
       <Tooltip label="Has the same access as your account">
         <Badge variant="light" color="gray">All projects</Badge>
       </Tooltip>
     );
+  }
+  // Still loading, or the list failed: that says nothing about the project.
+  if (!projects) {
+    return <Badge variant="light" color="gray">One project</Badge>;
   }
   const project = projects.find((p) => p.id === apiKey.projectId);
   if (!project) {
@@ -60,7 +64,7 @@ export default function ApiKeysCard() {
     queryKey: ['projects'],
     queryFn: getProjects,
   });
-  const projects = projectsData?.items ?? [];
+  const projects = projectsData?.items;
 
   const [createOpen, setCreateOpen] = useState(false);
   const [revealedKey, setRevealedKey] = useState<ApiKeyCreateResponse | null>(null);

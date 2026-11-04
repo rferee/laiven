@@ -63,6 +63,13 @@ export default function CreateApiKeyModal({ opened, onClose, onCreated }: Create
   // the project list and aren't capped.
   const ownRole = projects.find((p) => p.id === form.values.projectId)?.role;
 
+  // The next opening starts clean, with no input or failure from this one.
+  function handleClose() {
+    form.reset();
+    mutation.reset();
+    onClose();
+  }
+
   function handleSubmit(values: FormValues) {
     mutation.mutate({
       name: values.name.trim(),
@@ -73,7 +80,7 @@ export default function CreateApiKeyModal({ opened, onClose, onCreated }: Create
   }
 
   return (
-    <Modal opened={opened} onClose={onClose} title="Create API key" size="md" centered>
+    <Modal opened={opened} onClose={handleClose} title="Create API key" size="md" centered closeOnClickOutside={false}>
       <form onSubmit={form.onSubmit(handleSubmit)}>
         <Stack gap="md">
           {mutation.isError && (
@@ -119,7 +126,7 @@ export default function CreateApiKeyModal({ opened, onClose, onCreated }: Create
           )}
 
           <Group justify="flex-end">
-            <Button variant="subtle" onClick={onClose}>Cancel</Button>
+            <Button variant="subtle" onClick={handleClose}>Cancel</Button>
             <Button type="submit" loading={mutation.isPending}>Create</Button>
           </Group>
         </Stack>

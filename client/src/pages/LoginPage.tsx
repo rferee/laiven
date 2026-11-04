@@ -11,7 +11,7 @@ import {
 import { useForm } from '@mantine/form';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { IconAlertCircle, IconClockExclamation } from '@tabler/icons-react';
-import { login, checkSetupStatus } from '@/api/auth';
+import { login, checkSetupStatus, isSessionCookieKept, SESSION_COOKIE_HELP } from '@/api/auth';
 import AuthShell from '@/components/AuthShell';
 import { setSignedInUser, useAuth } from '@/hooks/useAuth';
 import { getApiErrorMessage } from '@/utils/errors';
@@ -63,7 +63,11 @@ export default function LoginPage() {
     setError(null);
     try {
       const user = await login(values.email.trim(), values.password);
-      setSignedInUser(queryClient, user);
+      if (await isSessionCookieKept()) {
+        setSignedInUser(queryClient, user);
+      } else {
+        setError(SESSION_COOKIE_HELP);
+      }
     } catch (err: unknown) {
       setError(getApiErrorMessage(err, 'Login failed. Please try again.'));
     } finally {

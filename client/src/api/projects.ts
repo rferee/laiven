@@ -8,7 +8,7 @@ export interface Project {
   createdAt: string;
   updatedAt: string;
   role?: string;
-  /** Only in the project list: live words, and the last change to the project or a word. */
+  /** Only in the project list: live words, and the last change to the project, a word or its configuration. */
   wordCount?: number;
   lastActivityAt?: string;
 }

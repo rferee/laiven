@@ -11,7 +11,7 @@ import {
 import { useForm } from '@mantine/form';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { IconAlertCircle, IconSparkles } from '@tabler/icons-react';
-import { setup, checkSetupStatus } from '@/api/auth';
+import { setup, checkSetupStatus, isSessionCookieKept, SESSION_COOKIE_HELP } from '@/api/auth';
 import AuthShell from '@/components/AuthShell';
 import LoadErrorAlert from '@/components/LoadErrorAlert';
 import { setSignedInUser } from '@/hooks/useAuth';
@@ -23,6 +23,7 @@ export default function SetupPage() {
   const queryClient = useQueryClient();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [cookieLost, setCookieLost] = useState(false);
 
   const {
     data: setupStatus,
@@ -52,10 +53,10 @@ export default function SetupPage() {
   });
 
   useEffect(() => {
-    if (!statusLoading && setupStatus && !setupStatus.needsSetup) {
+    if (!cookieLost && !statusLoading && setupStatus && !setupStatus.needsSetup) {
       navigate('/login', { replace: true });
     }
-  }, [setupStatus, statusLoading, navigate]);
+  }, [cookieLost, setupStatus, statusLoading, navigate]);
 
   const handleSubmit = async (values: {
     email: string;
@@ -71,15 +72,35 @@ export default function SetupPage() {
         displayName: values.displayName.trim(),
         password: values.password,
       });
-      setSignedInUser(queryClient, user);
+      const cookieKept = await isSessionCookieKept();
+      setCookieLost(!cookieKept);
+      if (cookieKept) setSignedInUser(queryClient, user);
       queryClient.setQueryData(['auth', 'setup-status'], { needsSetup: false });
-      navigate('/', { replace: true });
+      if (cookieKept) navigate('/', { replace: true });
     } catch (err: unknown) {
       setError(getApiErrorMessage(err, 'Setup failed. Please try again.'));
+      // Someone else may have finished setup while this form was open.
+      void refetchStatus();
     } finally {
       setLoading(false);
     }
   };
+
+  // The account exists, so this form can't be sent again.
+  if (cookieLost) {
+    return (
+      <AuthShell title="Welcome to Laiven" maxWidth={460}>
+        <Stack gap="md">
+          <Alert icon={<IconAlertCircle size={18} />} color="red" variant="light" title="Administrator account created">
+            {SESSION_COOKIE_HELP}
+          </Alert>
+          <Button fullWidth onClick={() => navigate('/login', { replace: true })}>
+            Go to sign in
+          </Button>
+        </Stack>
+      </AuthShell>
+    );
+  }
 
   if (statusLoading || (setupStatus && !setupStatus.needsSetup)) {
     return null;

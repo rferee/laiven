@@ -158,10 +158,9 @@ describe('RevealApiKeyModal', () => {
   });
 
   it('renders nothing when apiKey is null', () => {
-    const { container } = renderWithProviders(
-      <RevealApiKeyModal apiKey={null} onClose={() => {}} />,
-    );
-    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    renderWithProviders(<RevealApiKeyModal apiKey={null} onClose={() => {}} />);
+    // The modal renders in a portal, outside the render container.
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 });
 

@@ -1,8 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import { eq, and, asc, ilike, isNull, inArray, notExists, or, sql } from 'drizzle-orm';
+import { unionAll } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 import { db } from '../../db/connection.js';
-import { projects, projectMembers, users, words } from '../../db/schema/index.js';
+import { attributes, builders, derivativeTypes, projects, projectMembers, rules, users, variables, words } from '../../db/schema/index.js';
 import { capProjectRole, requireAuth, requireInstanceAdmin, requireProjectAccess } from '../../middleware/auth.js';
 import { conflict, isUniqueViolation, notFound } from '../../utils/errors.js';
 import type { Transaction } from '../../utils/project-scope.js';
@@ -54,9 +55,10 @@ async function assertKeepsProjectAdmin(tx: Transaction, projectId: string, userI
   }
 }
 
-/** Adds what the project cards show: live word count, and the last change to the project or a word. */
-async function withWordActivity<T extends { id: string; updatedAt: Date }>(rows: T[]) {
+/** Adds what the project cards show: live word count, and the last change to the project, a word or its configuration. */
+async function withProjectActivity<T extends { id: string; updatedAt: Date }>(rows: T[]) {
   if (rows.length === 0) return [];
+  const projectIds = rows.map((row) => row.id);
 
   const stats = await db.select({
     projectId: words.projectId,
@@ -64,16 +66,34 @@ async function withWordActivity<T extends { id: string; updatedAt: Date }>(rows:
     lastWordUpdate: sql<Date | null>`max(${words.updatedAt})`.mapWith(words.updatedAt),
   })
     .from(words)
-    .where(inArray(words.projectId, rows.map((row) => row.id)))
+    .where(inArray(words.projectId, projectIds))
     .groupBy(words.projectId);
   const statsByProject = new Map(stats.map((row) => [row.projectId, row]));
 
+  const configChanges = unionAll(
+    db.select({ projectId: attributes.projectId, changedAt: attributes.updatedAt }).from(attributes),
+    db.select({ projectId: variables.projectId, changedAt: variables.updatedAt }).from(variables),
+    db.select({ projectId: rules.projectId, changedAt: rules.updatedAt }).from(rules),
+    db.select({ projectId: builders.projectId, changedAt: builders.updatedAt }).from(builders),
+    db.select({ projectId: derivativeTypes.projectId, changedAt: derivativeTypes.updatedAt }).from(derivativeTypes),
+  ).as('config_changes');
+  const configStats = await db.select({
+    projectId: configChanges.projectId,
+    lastConfigUpdate: sql<Date | null>`max(${configChanges.changedAt})`.mapWith(words.updatedAt),
+  })
+    .from(configChanges)
+    .where(inArray(configChanges.projectId, projectIds))
+    .groupBy(configChanges.projectId);
+  const lastConfigUpdates = new Map(configStats.map((row) => [row.projectId, row.lastConfigUpdate]));
+
   return rows.map((row) => {
     const { wordCount = 0, lastWordUpdate = null } = statsByProject.get(row.id) ?? {};
+    const changes = [row.updatedAt, lastWordUpdate, lastConfigUpdates.get(row.id) ?? null]
+      .filter((date): date is Date => date !== null);
     return {
       ...row,
       wordCount,
-      lastActivityAt: lastWordUpdate && lastWordUpdate > row.updatedAt ? lastWordUpdate : row.updatedAt,
+      lastActivityAt: new Date(Math.max(...changes.map((date) => date.getTime()))),
     };
   });
 }
@@ -98,7 +118,7 @@ export async function projectRoutes(app: FastifyInstance) {
         ))
         .orderBy(asc(sql`lower(${projects.name})`), asc(projects.id));
 
-      return { items: await withWordActivity(allProjects) };
+      return { items: await withProjectActivity(allProjects) };
     }
 
     // Regular users see only their projects
@@ -120,7 +140,7 @@ export async function projectRoutes(app: FastifyInstance) {
       ))
       .orderBy(asc(sql`lower(${projects.name})`), asc(projects.id));
 
-    const withActivity = await withWordActivity(userProjects);
+    const withActivity = await withProjectActivity(userProjects);
     const roleByProject = new Map(memberships.map(m => [m.projectId, m.role]));
     return {
       items: withActivity.map(p => ({

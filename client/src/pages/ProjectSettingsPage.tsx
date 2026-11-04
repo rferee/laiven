@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
@@ -42,6 +42,7 @@ import {
   type MemberCandidate,
   type Project,
   type ProjectMember,
+  type UpdateProjectData,
 } from '@/api/projects';
 import LoadErrorAlert from '@/components/LoadErrorAlert';
 import { useAuth } from '@/hooks/useAuth';
@@ -63,38 +64,48 @@ function showError(err: unknown, fallback: string) {
   });
 }
 
-// Keyed by project in the page, so it starts from that project. A refetch updates the
-// fields only while they hold no unsaved edit.
+type ProjectFormValues = { name: string; description: string };
+
+// Keyed by project in the page, so it starts from that project. A refetch updates only
+// the fields with no unsaved edit and a save sends only the edited fields, so neither
+// undoes what another admin changed in the meantime.
 function ProjectGeneralForm({ project, canManage }: { project: Project; canManage: boolean }) {
   const queryClient = useQueryClient();
   const name = project.name;
   const description = project.description ?? '';
+  // What the server last said. A field that differs from it holds an edit.
+  const server = useRef<ProjectFormValues>({ name, description });
 
-  const form = useForm({
+  const form = useForm<ProjectFormValues>({
     initialValues: { name, description },
     validate: { name: requiredText('Project name') },
   });
 
   useEffect(() => {
-    if (!form.isDirty()) {
-      form.setValues({ name, description });
-      form.resetDirty({ name, description });
-    }
+    const previous = server.current;
+    server.current = { name, description };
+    const current = form.getValues();
+    if (current.name === previous.name) form.setFieldValue('name', name);
+    if (current.description === previous.description) form.setFieldValue('description', description);
     // Only a change on the server should touch the fields.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [name, description]);
 
   const updateMutation = useMutation({
-    mutationFn: (values: { name: string; description: string }) =>
-      updateProject(project.id, {
-        name: values.name.trim(),
-        // The same as creating a project with no description.
-        description: values.description.trim() || null,
-      }),
-    onSuccess: (updated) => {
+    mutationFn: (values: ProjectFormValues) => {
+      const updates: UpdateProjectData = {};
+      if (values.name !== server.current.name) updates.name = values.name.trim();
+      // The same as creating a project with no description.
+      if (values.description !== server.current.description) updates.description = values.description.trim() || null;
+      return updateProject(project.id, updates);
+    },
+    onSuccess: (updated, sent) => {
       const saved = { name: updated.name, description: updated.description ?? '' };
-      form.setValues(saved);
-      form.resetDirty(saved);
+      server.current = saved;
+      // Anything typed during the save stays, as an edit.
+      const current = form.getValues();
+      if (current.name === sent.name) form.setFieldValue('name', saved.name);
+      if (current.description === sent.description) form.setFieldValue('description', saved.description);
       queryClient.invalidateQueries({ queryKey: ['project', project.id] });
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       notifications.show({
@@ -106,6 +117,8 @@ function ProjectGeneralForm({ project, canManage }: { project: Project; canManag
     },
     onError: (err) => showError(err, 'Failed to update project.'),
   });
+
+  const hasEdits = form.values.name !== server.current.name || form.values.description !== server.current.description;
 
   return (
     <form onSubmit={form.onSubmit((values) => updateMutation.mutate(values))} noValidate>
@@ -126,7 +139,7 @@ function ProjectGeneralForm({ project, canManage }: { project: Project; canManag
         />
         {canManage ? (
           <Group justify="flex-end">
-            <Button type="submit" loading={updateMutation.isPending}>
+            <Button type="submit" disabled={!hasEdits} loading={updateMutation.isPending}>
               Save Changes
             </Button>
           </Group>
@@ -268,7 +281,8 @@ function DeleteProjectModal({ project, onClose }: { project: Project; onClose: (
       <Stack gap="md">
         <Alert color="red" variant="light" icon={<IconAlertTriangle size={16} />}>
           <strong>{project.name}</strong> will disappear for everyone, with all its words,
-          configuration, rules, builders and version history. Laiven has no way to restore it.
+          configuration, rules, builders and version history. Laiven has no way to restore it,
+          and the data stays in the database, so this does not erase it.
         </Alert>
         <TextInput
           label="Type the project name to confirm"
@@ -550,8 +564,9 @@ export default function ProjectSettingsPage() {
               variant="light"
               icon={<IconAlertTriangle size={16} />}
             >
-              Deleting a project removes it and all its words, configuration, rules, builders,
-              and version history from Laiven. It can&apos;t be restored from the app.
+              Deleting a project hides it and all its words, configuration, rules, builders,
+              and version history from everyone. It can&apos;t be restored from the app, and the
+              data stays in the database, so this does not erase it.
             </Alert>
             <Button
               color="red"
