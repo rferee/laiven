@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import type { CSSProperties } from 'react';
 import {
   Anchor,
   Stack,
@@ -15,7 +16,9 @@ import {
   Switch,
   SegmentedControl,
   Fieldset,
+  UnstyledButton,
 } from '@mantine/core';
+import { IconChevronDown, IconChevronUp } from '@tabler/icons-react';
 import { useNodeTypes } from './useNodeTypes';
 import { categoryColor } from './graphUtils';
 import type { ConfigField, GraphEdge } from './types';
@@ -113,18 +116,14 @@ function NumberField({
   label,
   description,
   placeholder,
-  error,
-  allowDecimal,
   value,
   onCommit,
 }: {
   label?: string;
   description?: string;
   placeholder?: string;
-  error?: string | null;
-  allowDecimal?: boolean;
   value: unknown;
-  onCommit: (value: number | string | undefined) => void;
+  onCommit: (value: number | undefined) => void;
 }) {
   const stored = numberFieldValue(value);
   const [text, setText] = useState<number | string>(stored);
@@ -138,15 +137,94 @@ function NumberField({
       label={label}
       description={description}
       placeholder={placeholder}
-      error={error}
-      allowDecimal={allowDecimal}
       size="xs"
       value={text}
       onChange={(next) => {
         setText(next);
-        // The input hands over text past the exact range. A whole number there is kept as digits.
-        const digits = allowDecimal === false && typeof next === 'string' && isWholeLiteral(next);
-        onCommit(typeof next === 'number' || digits ? next : undefined);
+        onCommit(typeof next === 'number' ? next : undefined);
+      }}
+    />
+  );
+}
+
+/** What an integer field's text stores: a number while one holds it exactly, otherwise the digits. */
+function integerFromText(text: string): number | string | undefined {
+  const trimmed = text.trim();
+  if (!WHOLE_NUMBER_TEXT.test(trimmed) || !isWholeLiteral(trimmed)) return undefined;
+  const number = Number(trimmed);
+  return Number.isSafeInteger(number) ? number : trimmed;
+}
+
+const INTEGER_INPUT = /^[+-]?\d*$/;
+
+function integerStep(text: string, step: bigint): string {
+  const trimmed = text.trim();
+  return String((WHOLE_NUMBER_TEXT.test(trimmed) ? BigInt(trimmed) : 0n) + step);
+}
+
+/**
+ * A plain text box, because Mantine's NumberInput turns its value into a rounded number on
+ * blur, on its steppers and while typing a negative one. Nothing here goes through a
+ * number unless a number holds it exactly. Partial input such as "-" stays on screen, and
+ * clearing removes the value.
+ */
+function IntegerField({
+  error,
+  value,
+  onCommit,
+}: {
+  error?: string | null;
+  value: unknown;
+  onCommit: (value: number | string | undefined) => void;
+}) {
+  const [text, setText] = useState(value === null || value === undefined ? '' : String(value));
+
+  useEffect(() => {
+    // The text on screen may be another spelling of this value, such as "-0" or "+5".
+    setText((current) => (integerFromText(current) === value ? current : value === null || value === undefined ? '' : String(value)));
+  }, [value]);
+
+  const apply = (next: string) => {
+    setText(next);
+    onCommit(integerFromText(next));
+  };
+
+  const stepper = (direction: 'up' | 'down') => (
+    <UnstyledButton
+      className={NumberInput.classes.control}
+      data-direction={direction}
+      tabIndex={-1}
+      aria-hidden
+      // Not a click on the way out of the text box: the focus stays where it is.
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => apply(integerStep(text, direction === 'up' ? 1n : -1n))}
+    >
+      {direction === 'up' ? <IconChevronUp size={10} /> : <IconChevronDown size={10} />}
+    </UnstyledButton>
+  );
+
+  return (
+    <TextInput
+      size="xs"
+      inputMode="numeric"
+      error={error}
+      value={text}
+      rightSectionWidth={17}
+      rightSection={
+        <div className={NumberInput.classes.controls} style={{ '--ni-chevron-size': 'var(--ni-chevron-size-xs)' } as CSSProperties}>
+          {stepper('up')}
+          {stepper('down')}
+        </div>
+      }
+      onChange={(event) => {
+        const next = event.currentTarget.value;
+        // Only digits and a sign get in. A stored value that is something else can be deleted.
+        if (INTEGER_INPUT.test(next.trim()) || (!INTEGER_INPUT.test(text.trim()) && next.length < text.length)) apply(next);
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        apply(integerStep(text, event.key === 'ArrowUp' ? 1n : -1n));
       }}
     />
   );
@@ -458,8 +536,7 @@ export function NodeInspector({
               />
             )}
             {valueType === 'integer' && (
-              <NumberField
-                allowDecimal={false}
+              <IntegerField
                 error={integerError}
                 value={currentValue}
                 onCommit={(next) =>
