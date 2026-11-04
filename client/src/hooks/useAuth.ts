@@ -1,17 +1,46 @@
 import { useSyncExternalStore } from 'react';
-import { useQuery, type QueryClient } from '@tanstack/react-query';
+import { useQuery, type QueryClient, type QueryFunctionContext } from '@tanstack/react-query';
 import { getMe, type User } from '@/api/auth';
-import { announceSessionChange, getSessionState, rememberSessionUser, subscribeToSession } from '@/api/session';
+import {
+  announceSessionChange,
+  getSessionState,
+  markSessionExpired,
+  rememberSessionUser,
+  subscribeToSession,
+} from '@/api/session';
 import { getApiErrorStatus } from '@/utils/errors';
+import { appUrl } from '@/utils/navigation';
 
 export const AUTH_QUERY_KEY = ['auth', 'me'] as const;
 
 const AUTH_RETRY_DELAY_MS = 15_000;
 
+/**
+ * Leave the page and everything in memory, so one user's data can't reach another.
+ * Unsaved edits can make the browser ask first. Staying then leaves the previous user's
+ * page under the sign-in dialog, not in use on the new user's session.
+ */
+export function reloadAsNewUser() {
+  markSessionExpired();
+  window.location.assign(appUrl('/'));
+}
+
 /** null means the server said nobody is signed in. Every other failure throws. */
-async function fetchCurrentUser(): Promise<User | null> {
+async function fetchCurrentUser({ client, signal }: QueryFunctionContext): Promise<User | null> {
   try {
     const user = await getMe();
+    // Replaced by a newer read, or signed out since: this answer no longer speaks for the tab.
+    if (signal.aborted) return user;
+    const known = getSessionState().user;
+    if (known && known.id !== user.id) {
+      // The cookie now belongs to someone else, and this tab holds the previous user's
+      // data. The new user is never exposed here: the page is on its way out.
+      reloadAsNewUser();
+      return await new Promise<never>(() => {});
+    }
+    // In this order: the route guard reads both, and a page whose session just came back
+    // must never look signed out, or it would be sent to the login page and lose its draft.
+    client.setQueryData(AUTH_QUERY_KEY, user);
     rememberSessionUser(user);
     return user;
   } catch (err) {

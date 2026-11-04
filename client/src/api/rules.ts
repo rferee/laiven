@@ -1,6 +1,7 @@
 import apiClient from '@/api/client';
 import type { RegenerationStatus } from '@/api/words';
 import type { NodeGraph, TraceStep } from '@/node-editor/types';
+import { getApiErrorStatus } from '@/utils/errors';
 
 export type RuleGraph = NodeGraph;
 
@@ -124,7 +125,8 @@ export async function deleteRule(projectId: string, id: string) {
  *
  * A failed link removes the new rule again, so a retry starts clean and no orphan stays
  * in the library. If that removal fails too, the rule is left in `leftover` so the next
- * attempt links it instead of creating another. The original error is what is thrown.
+ * attempt links it instead of creating another, unless it turns out to be gone: a removal
+ * can succeed with its response lost. The original error is what is thrown.
  */
 export async function createAndLinkRule(
   projectId: string,
@@ -136,6 +138,16 @@ export async function createAndLinkRule(
     await deleteRule(projectId, leftover.current.id).catch(() => undefined);
     leftover.current = null;
   }
+  if (leftover.current) {
+    const stillThere = await getRule(projectId, leftover.current.id).then(
+      () => true,
+      (err: unknown) => {
+        if (getApiErrorStatus(err) === 404) return false;
+        throw err;
+      },
+    );
+    if (!stillThere) leftover.current = null;
+  }
   const rule = leftover.current ?? (await createRule(projectId, { ...payload, enabled: false }));
   try {
     await link(rule.id);
@@ -145,8 +157,8 @@ export async function createAndLinkRule(
     try {
       await deleteRule(projectId, rule.id);
       leftover.current = null;
-    } catch {
-      leftover.current = rule;
+    } catch (deleteErr) {
+      leftover.current = getApiErrorStatus(deleteErr) === 404 ? null : rule;
     }
     throw err;
   }

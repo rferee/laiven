@@ -51,11 +51,6 @@ export function markSessionExpired() {
   if (state.user) setState({ user: state.user, expired: true });
 }
 
-/** The same user signed back in somewhere else. */
-export function clearSessionExpired() {
-  if (state.user) setState({ user: state.user, expired: false });
-}
-
 // Other tabs of this browser share the session cookie, so they need to hear about
 // sign-ins and sign-outs. Not every environment has BroadcastChannel.
 const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('laiven-session');

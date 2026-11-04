@@ -5,16 +5,11 @@ import { notifications, notificationsStore } from '@mantine/notifications';
 import { useQueryClient } from '@tanstack/react-query';
 import { IconAlertCircle } from '@tabler/icons-react';
 import { login } from '@/api/auth';
-import { clearSessionExpired, getSessionState, markSessionExpired, subscribeToSessionChanges } from '@/api/session';
-import { AUTH_QUERY_KEY, setSignedInUser, useSessionState } from '@/hooks/useAuth';
+import { announceSessionChange, getSessionState, markSessionExpired, subscribeToSessionChanges } from '@/api/session';
+import { AUTH_QUERY_KEY, reloadAsNewUser, setSignedInUser, useSessionState } from '@/hooks/useAuth';
 import { getApiErrorMessage } from '@/utils/errors';
 import { appUrl, currentAppPath, loginPath } from '@/utils/navigation';
 import { validateEmail } from '@/utils/validation';
-
-/** Leave the page and everything in memory, so one user's data can't reach another. */
-function reloadAsNewUser() {
-  window.location.assign(appUrl('/'));
-}
 
 function SessionExpiredForm({ email }: { email: string }) {
   const queryClient = useQueryClient();
@@ -36,6 +31,8 @@ function SessionExpiredForm({ email }: { email: string }) {
       const previous = getSessionState().user;
       const user = await login(values.email.trim(), values.password);
       if (previous && previous.id !== user.id) {
+        // Other tabs still hold the previous user's data, on what is now this user's cookie.
+        announceSessionChange({ type: 'login', userId: user.id });
         reloadAsNewUser();
         return;
       }
@@ -127,8 +124,11 @@ export default function SessionWatcher() {
         if (known && known.id !== message.userId) {
           reloadAsNewUser();
         } else if (known) {
-          clearSessionExpired();
-          queryClient.invalidateQueries();
+          // The dialog stays up until /auth/me has answered, which clears it. A page whose
+          // auth query is empty would otherwise go to the login page and lose its draft.
+          void queryClient.refetchQueries({ queryKey: AUTH_QUERY_KEY }).then(() => {
+            if (!getSessionState().expired) queryClient.invalidateQueries();
+          });
         } else {
           queryClient.invalidateQueries({ queryKey: AUTH_QUERY_KEY });
         }
