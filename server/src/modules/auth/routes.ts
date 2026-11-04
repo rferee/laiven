@@ -154,7 +154,9 @@ export async function authRoutes(app: FastifyInstance) {
     if (body.displayName !== undefined) setValues.displayName = body.displayName;
 
     if (body.newPassword === undefined) {
-      const [updated] = await db.update(users).set(setValues).where(eq(users.id, user.id)).returning();
+      const [updated] = await db.update(users).set(setValues)
+        .where(and(eq(users.id, user.id), isNull(users.deletedAt))).returning();
+      if (!updated) throw unauthorized();
       return toPublicUser(updated);
     }
 
@@ -168,11 +170,14 @@ export async function authRoutes(app: FastifyInstance) {
 
     // A password change ends every other session and revokes all API keys: the usual
     // reason to change it is suspected compromise. Only this session continues.
+    // Hashing takes long enough for a reset or another change to land first. That moves
+    // the epoch, and the old credentials this request proved no longer count.
     const updated = await db.transaction(async (tx) => {
       const [row] = await tx.update(users)
         .set({ ...setValues, sessionEpoch: sql`${users.sessionEpoch} + 1` })
-        .where(eq(users.id, user.id))
+        .where(and(eq(users.id, user.id), eq(users.sessionEpoch, user.sessionEpoch), isNull(users.deletedAt)))
         .returning();
+      if (!row) throw unauthorized();
       await tx.delete(apiKeys).where(eq(apiKeys.userId, user.id));
       return row;
     });
