@@ -505,49 +505,129 @@ describe('Auth — profile updates', () => {
   });
 });
 
-describe('Auth — API key after user removed from project', () => {
-  it('documents behavior when API key user loses project access', async () => {
-    // Create a user and add to project as editor
-    const { id: userId, cookies: userCookies } = await createUserAndLogin(app, adminCookies, {
-      email: 'authtest-projkey@test.local',
-      displayName: 'Project Key User',
+describe('Auth — an API key never does more than its owner may', () => {
+  let scopeProjectId: string;
+  let counter = 0;
+
+  // These reach the role check and then fail on the empty body: 400 means allowed, and
+  // nothing gets written.
+  async function abilities(key: string, target = scopeProjectId) {
+    const base = `/api/v1/projects/${target}`;
+    const headers = { 'x-api-key': key };
+    const [read, edit, admin] = await Promise.all([
+      injectNoAuth(app, { method: 'GET', url: `${base}/attributes`, headers }),
+      injectNoAuth(app, { method: 'POST', url: `${base}/words`, headers, payload: {} }),
+      injectNoAuth(app, { method: 'POST', url: `${base}/attributes`, headers, payload: {} }),
+    ]);
+    return { read: read.statusCode, edit: edit.statusCode, admin: admin.statusCode };
+  }
+  const VIEWER = { read: 200, edit: 403, admin: 403 };
+  const EDITOR = { read: 200, edit: 400, admin: 403 };
+  const PROJECT_ADMIN = { read: 200, edit: 400, admin: 400 };
+  const NO_ACCESS = { read: 403, edit: 403, admin: 403 };
+
+  async function ownerWithKey(membership: string | null, keyBody: Record<string, unknown>) {
+    const { id, cookies } = await createUserAndLogin(app, adminCookies, {
+      email: `authtest-keycap-${++counter}@test.local`,
+      displayName: 'Key Owner',
       password: 'password123!',
     });
+    if (membership) await addProjectMember(app, adminCookies, scopeProjectId, id, membership);
+    const res = await inject(app, cookies, { method: 'POST', url: '/api/v1/auth/api-keys', payload: { name: 'key', ...keyBody } });
+    expect(res.statusCode).toBe(200);
+    return { id, key: res.json().key as string };
+  }
 
-    await addProjectMember(app, adminCookies, projectId, userId, 'editor');
+  const memberUrl = (userId: string) => `/api/v1/projects/${scopeProjectId}/members/${userId}`;
+  const setRole = async (userId: string, role: string) => {
+    const res = await inject(app, adminCookies, { method: 'PATCH', url: memberUrl(userId), payload: { role } });
+    expect(res.statusCode).toBe(200);
+  };
+  const removeMember = async (userId: string) => {
+    const res = await inject(app, adminCookies, { method: 'DELETE', url: memberUrl(userId) });
+    expect(res.statusCode).toBe(200);
+  };
 
-    // Create an API key for that user
-    const keyRes = await inject(app, userCookies, {
+  beforeAll(async () => {
+    const res = await inject(app, adminCookies, { method: 'POST', url: '/api/v1/projects', payload: { name: 'KeyCapProject' } });
+    expect(res.statusCode).toBe(200);
+    scopeProjectId = res.json().id;
+  });
+
+  it.each([
+    ['viewer', 'project_admin', VIEWER],
+    ['viewer', 'editor', VIEWER],
+    ['editor', 'project_admin', EDITOR],
+    ['project_admin', 'project_admin', PROJECT_ADMIN],
+    ['project_admin', 'editor', EDITOR],
+    ['project_admin', 'viewer', VIEWER],
+  ])('a %s holding a %s key acts as the lower of the two', async (membership, role, expected) => {
+    const { key } = await ownerWithKey(membership, { projectId: scopeProjectId, role });
+    expect(await abilities(key)).toEqual(expected);
+  });
+
+  it.each([
+    ['scoped', true],
+    ['unscoped', false],
+  ])('a %s key stops working when its owner is removed from the project', async (_label, scoped) => {
+    const { id, key } = await ownerWithKey('editor', scoped ? { projectId: scopeProjectId, role: 'editor' } : {});
+    expect(await abilities(key)).toEqual(EDITOR);
+
+    await removeMember(id);
+
+    expect(await abilities(key)).toEqual(NO_ACCESS);
+  });
+
+  it.each([
+    ['scoped', true],
+    ['unscoped', false],
+  ])('a %s key follows its owner being demoted', async (_label, scoped) => {
+    const { id, key } = await ownerWithKey('project_admin', scoped ? { projectId: scopeProjectId, role: 'project_admin' } : {});
+    expect(await abilities(key)).toEqual(PROJECT_ADMIN);
+
+    await setRole(id, 'viewer');
+
+    expect(await abilities(key)).toEqual(VIEWER);
+  });
+
+  it('promoting the owner does not lift the cap the key was made with', async () => {
+    const { id, key } = await ownerWithKey('viewer', { projectId: scopeProjectId, role: 'editor' });
+    expect(await abilities(key)).toEqual(VIEWER);
+
+    await setRole(id, 'project_admin');
+
+    expect(await abilities(key)).toEqual(EDITOR);
+  });
+
+  it("an instance admin's scoped key loses its reach when the owner stops being one", async () => {
+    const { id, key } = await ownerWithKey(null, {});
+    const promote = await inject(app, adminCookies, { method: 'PATCH', url: `/api/v1/users/${id}`, payload: { role: 'instance_admin' } });
+    expect(promote.statusCode).toBe(200);
+    const ownerCookies = await login(app, `authtest-keycap-${counter}@test.local`, 'password123!');
+    const scopedRes = await inject(app, ownerCookies, {
       method: 'POST',
       url: '/api/v1/auth/api-keys',
-      payload: { name: 'project-scoped-key' },
+      payload: { name: 'scoped', projectId: scopeProjectId, role: 'project_admin' },
     });
-    expect(keyRes.statusCode).toBe(200);
-    const { key } = JSON.parse(keyRes.body);
+    expect(scopedRes.statusCode).toBe(200);
+    const scoped = scopedRes.json().key as string;
+    expect(await abilities(scoped)).toEqual(PROJECT_ADMIN);
+    expect(await abilities(key)).toEqual(PROJECT_ADMIN);
 
-    // Verify the key works for project access
-    const beforeRes = await injectNoAuth(app, {
-      method: 'GET',
-      url: `/api/v1/projects/${projectId}/attributes`,
-      headers: { 'x-api-key': key },
-    });
-    expect(beforeRes.statusCode).toBe(200);
+    const demote = await inject(app, adminCookies, { method: 'PATCH', url: `/api/v1/users/${id}`, payload: { role: 'user' } });
+    expect(demote.statusCode).toBe(200);
 
-    // Remove user from project (endpoint uses userId, not membership id)
-    const removeRes = await inject(app, adminCookies, {
-      method: 'DELETE',
-      url: `/api/v1/projects/${projectId}/members/${userId}`,
-    });
-    expect(removeRes.statusCode).toBe(200);
+    expect(await abilities(scoped)).toEqual(NO_ACCESS);
+    expect(await abilities(key)).toEqual(NO_ACCESS);
+  });
 
-    // Try to use the API key to access the project after removal
-    const afterRes = await injectNoAuth(app, {
-      method: 'GET',
-      url: `/api/v1/projects/${projectId}/attributes`,
-      headers: { 'x-api-key': key },
-    });
-    // The user lost project access, so should get 403
-    expect(afterRes.statusCode).toBe(403);
+  it('a key of a deactivated owner stops authenticating at all', async () => {
+    const { id, key } = await ownerWithKey('editor', { projectId: scopeProjectId, role: 'editor' });
+
+    const res = await inject(app, adminCookies, { method: 'DELETE', url: `/api/v1/users/${id}` });
+    expect(res.statusCode).toBe(200);
+
+    expect(await abilities(key)).toEqual({ read: 401, edit: 401, admin: 401 });
   });
 });
 

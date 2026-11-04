@@ -1,5 +1,6 @@
 import type { NodeDefinition } from '../types.js';
-import { asString, collectInputs, graphemes, normalizeValue, ownGet, readCount } from '../coerce.js';
+import { toNfc } from '../../../utils/unicode.js';
+import { asString, collectInputs, graphemes, normalizeValue, ownGet, portOrConfig, readCount } from '../coerce.js';
 import { MAX_STRING_LENGTH } from '../limits.js';
 import { regexReplace } from '../safe-regex.js';
 
@@ -20,7 +21,7 @@ const transformNodes: NodeDefinition[] = [
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'suffix', label: 'Suffix', type: 'text' }],
     execute: (node, inputs) => {
-      return { output: asString(inputs.input) + asString(inputs.suffix ?? node.data.suffix) };
+      return { output: asString(inputs.input) + asString(portOrConfig(inputs.suffix, node.data.suffix)) };
     },
   },
 
@@ -37,7 +38,7 @@ const transformNodes: NodeDefinition[] = [
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'prefix', label: 'Prefix', type: 'text' }],
     execute: (node, inputs) => {
-      return { output: asString(inputs.prefix ?? node.data.prefix) + asString(inputs.input) };
+      return { output: asString(portOrConfig(inputs.prefix, node.data.prefix)) + asString(inputs.input) };
     },
   },
 
@@ -52,7 +53,7 @@ const transformNodes: NodeDefinition[] = [
     configFields: [{ key: 'n', label: 'N', type: 'number' }],
     execute: (node, inputs) => {
       const characters = graphemes(asString(inputs.input));
-      const n = readCount(inputs.n ?? node.data.n, 'N');
+      const n = readCount(portOrConfig(inputs.n, node.data.n), 'N');
       return { output: characters.slice(0, Math.max(0, characters.length - n)).join('') };
     },
   },
@@ -68,7 +69,7 @@ const transformNodes: NodeDefinition[] = [
     configFields: [{ key: 'n', label: 'N', type: 'number' }],
     execute: (node, inputs) => {
       const characters = graphemes(asString(inputs.input));
-      const n = readCount(inputs.n ?? node.data.n, 'N');
+      const n = readCount(portOrConfig(inputs.n, node.data.n), 'N');
       return { output: characters.slice(n).join('') };
     },
   },
@@ -91,8 +92,8 @@ const transformNodes: NodeDefinition[] = [
     ],
     execute: (node, inputs) => {
       const input = asString(inputs.input);
-      const search = asString(inputs.search ?? node.data.search);
-      const replaceWith = asString(inputs.replaceWith ?? node.data.replaceWith);
+      const search = asString(portOrConfig(inputs.search, node.data.search));
+      const replaceWith = asString(portOrConfig(inputs.replaceWith, node.data.replaceWith));
       if (search === '') return { output: input };
 
       const parts = input.split(search);
@@ -129,8 +130,8 @@ const transformNodes: NodeDefinition[] = [
       },
     ],
     execute: (node, inputs, _context, runtime) => {
-      const pattern = asString(inputs.pattern ?? node.data.pattern);
-      const replaceWith = asString(inputs.replaceWith ?? node.data.replaceWith);
+      const pattern = asString(portOrConfig(inputs.pattern, node.data.pattern));
+      const replaceWith = asString(portOrConfig(inputs.replaceWith, node.data.replaceWith));
       const flags = node.data.flags === undefined || node.data.flags === null ? 'g' : asString(node.data.flags);
       return { output: regexReplace(pattern, flags, asString(inputs.input), replaceWith, runtime?.regexTimeoutMs) };
     },
@@ -153,8 +154,8 @@ const transformNodes: NodeDefinition[] = [
       { key: 'end', label: 'End', type: 'number', unsetLabel: 'End of the input' },
     ],
     execute: (node, inputs) => {
-      const start = readCount(inputs.start ?? node.data.start, 'Start');
-      const rawEnd = inputs.end ?? node.data.end;
+      const start = readCount(portOrConfig(inputs.start, node.data.start), 'Start');
+      const rawEnd = portOrConfig(inputs.end, node.data.end);
       const end = rawEnd === null || rawEnd === undefined || rawEnd === '' ? undefined : readCount(rawEnd, 'End');
       return { output: graphemes(asString(inputs.input)).slice(start, end).join('') };
     },
@@ -201,7 +202,7 @@ const transformNodes: NodeDefinition[] = [
     configFields: [{ key: 'separator', label: 'Separator', type: 'text' }],
     execute: (node, inputs) => {
       const parts = collectInputs(inputs, ['a', 'b']).map(asString).filter(part => part !== '');
-      const separator = asString(inputs.separator ?? node.data.separator);
+      const separator = asString(portOrConfig(inputs.separator, node.data.separator));
       // Checked before joining: many edges from one long value would allocate far past the limit.
       const length = parts.reduce((sum, part) => sum + part.length, separator.length * Math.max(0, parts.length - 1));
       if (length > MAX_STRING_LENGTH) {
@@ -222,7 +223,7 @@ const transformNodes: NodeDefinition[] = [
     configFields: [{ key: 'n', label: 'N', type: 'number' }],
     execute: (node, inputs) => {
       const characters = graphemes(asString(inputs.input));
-      const n = readCount(inputs.n ?? node.data.n, 'N');
+      const n = readCount(portOrConfig(inputs.n, node.data.n), 'N');
       return { output: characters.slice(Math.max(0, characters.length - n)).join('') };
     },
   },
@@ -238,7 +239,7 @@ const transformNodes: NodeDefinition[] = [
     configFields: [{ key: 'n', label: 'N', type: 'number' }],
     execute: (node, inputs) => {
       const characters = graphemes(asString(inputs.input));
-      const n = readCount(inputs.n ?? node.data.n, 'N');
+      const n = readCount(portOrConfig(inputs.n, node.data.n), 'N');
       return { output: characters.slice(0, n).join('') };
     },
   },
@@ -258,7 +259,7 @@ const transformNodes: NodeDefinition[] = [
     execute: (node, inputs) => {
       const key = asString(inputs.key);
       const map = (node.data.map ?? {}) as Record<string, string>;
-      const matchingKey = Object.keys(map).find(candidate => candidate.normalize('NFC') === key);
+      const matchingKey = Object.keys(map).find(candidate => toNfc(candidate) === key);
       const value = matchingKey === undefined ? undefined : ownGet(map, matchingKey);
       return { output: normalizeValue(value ?? node.data.defaultValue ?? null) };
     },

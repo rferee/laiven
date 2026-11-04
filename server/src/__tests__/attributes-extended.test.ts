@@ -155,7 +155,7 @@ describe('Attributes Extended', () => {
 
     // Create second word with exact same value — should fail
     const { res: w2Res } = await createWord({ [identifier]: 'UniqueVal' });
-    expect(w2Res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(w2Res.statusCode).toBe(400);
 
     // Create third word with different case — should succeed
     const { res: w3Res } = await createWord({ [identifier]: 'uniqueval' });
@@ -179,11 +179,11 @@ describe('Attributes Extended', () => {
 
     // Same value different case — should fail
     const { res: w2Res } = await createWord({ [identifier]: 'casetest' });
-    expect(w2Res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(w2Res.statusCode).toBe(400);
 
     // Same exact value — should also fail
     const { res: w3Res } = await createWord({ [identifier]: 'CaseTest' });
-    expect(w3Res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(w3Res.statusCode).toBe(400);
 
     await deleteAttribute(attr.id);
   });
@@ -208,31 +208,25 @@ describe('Attributes Extended', () => {
   });
 
   // 12. one_of with empty options array
-  it('should handle one_of attribute with empty options', async () => {
-    const { res, body } = await createAttribute({
+  it('should refuse a one_of attribute with no options', async () => {
+    const { res } = await createAttribute({
       name: 'AttrTest-EmptyOneOf',
       type: 'one_of',
       options: [],
     });
-    // Might succeed with empty options or reject — either is valid, just check it doesn't crash
-    expect([200, 400]).toContain(res.statusCode);
-    if (res.statusCode === 200) {
-      await deleteAttribute(body.id);
-    }
+    expect(res.statusCode).toBe(400);
   });
 
   // 13. one_of with duplicate options
-  it('should handle one_of attribute with duplicate options', async () => {
+  it('should deduplicate the options of a one_of attribute', async () => {
     const { res, body } = await createAttribute({
       name: 'AttrTest-DupeOptions',
       type: 'one_of',
       options: ['Alpha', 'Alpha', 'Beta'],
     });
-    // Might deduplicate or reject — either is valid behavior
-    expect([200, 400, 409]).toContain(res.statusCode);
-    if (res.statusCode === 200) {
-      await deleteAttribute(body.id);
-    }
+    expect(res.statusCode).toBe(200);
+    expect(body.options).toEqual(['Alpha', 'Beta']);
+    await deleteAttribute(body.id);
   });
 
   // 14. Duplicate attribute name in same project returns 409

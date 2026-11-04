@@ -1,5 +1,5 @@
 import type { NodeDefinition } from '../types.js';
-import { asString, toBool } from '../coerce.js';
+import { asString, portOrConfig, toBool } from '../coerce.js';
 
 const flowNodes: NodeDefinition[] = [
   {
@@ -48,7 +48,7 @@ const flowNodes: NodeDefinition[] = [
       } else {
         throw new Error('The Pass input is not connected');
       }
-      return { output: pass, message: asString(inputs.message ?? node.data.message), _terminal: true, _type: 'rule' };
+      return { output: pass, message: asString(portOrConfig(inputs.message, node.data.message)), _terminal: true, _type: 'rule' };
     },
   },
 

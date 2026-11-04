@@ -11,6 +11,8 @@ import {
   createUserAndLogin, addProjectMember, createWord,
   type TestContext,
 } from './helpers.js';
+import { db } from '../db/connection.js';
+import { words } from '../db/schema/index.js';
 
 let ctx: TestContext;
 let app: FastifyInstance;
@@ -43,6 +45,7 @@ describe('Cross-Cutting Concerns', () => {
         translation: 'soft delete test',
         word_type: 'Noun',
       });
+      expect(word.id).toBeDefined();
 
       await inject(app, adminCookies, {
         method: 'DELETE',
@@ -64,6 +67,7 @@ describe('Cross-Cutting Concerns', () => {
         translation: 'search delete test',
         word_type: 'Noun',
       });
+      expect(word.id).toBeDefined();
 
       await inject(app, adminCookies, {
         method: 'DELETE',
@@ -158,13 +162,9 @@ describe('Cross-Cutting Concerns', () => {
           options: ['Alpha', 'Beta', 'Gamma'],
         },
       });
-      expect(res.statusCode).toBeLessThan(500);
-      // Should succeed (200/201) — backend normalizes hyphen to underscore
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        const attr = JSON.parse(res.body);
-        // The stored type is one_of (underscore) but the response denormalizes back to one-of
-        expect(['one_of', 'one-of']).toContain(attr.type ?? attr.dataType);
-      }
+      // The client's hyphenated form is stored as one_of and sent back hyphenated.
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body).type).toBe('one-of');
     });
   });
 
@@ -178,15 +178,24 @@ describe('Cross-Cutting Concerns', () => {
       expect(body.items).toHaveLength(2);
     });
 
-    it('8. GET /words with limit=200 caps at 100 or returns all available', async () => {
+    it('8. GET /words with limit=200 returns at most 100, and says how many exist', async () => {
+      const projRes = await inject(app, adminCookies, {
+        method: 'POST',
+        url: '/api/v1/projects',
+        payload: { name: uniqueName('CapTestProject') },
+      });
+      expect(projRes.statusCode).toBeLessThan(300);
+      const capProjectId = JSON.parse(projRes.body).id;
+      await db.insert(words).values(Array.from({ length: 101 }, () => ({ projectId: capProjectId })));
+
       const res = await inject(app, adminCookies, {
         method: 'GET',
-        url: `/api/v1/projects/${projectId}/words?limit=200`,
+        url: `/api/v1/projects/${capProjectId}/words?limit=200`,
       });
+      expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
-      // Server caps limit at 100 via Math.min(parseInt(limitStr || '50'), 100)
-      expect(body.items.length).toBeLessThanOrEqual(100);
-      expect(body.items.length).toBeGreaterThan(0);
+      expect(body.items).toHaveLength(100);
+      expect(body.total).toBe(101);
     });
 
     it('8b. GET /words with offset=2&limit=2 returns total and non-overlapping page', async () => {
@@ -325,8 +334,7 @@ describe('Cross-Cutting Concerns', () => {
         method: 'GET',
         url: `/api/v1/projects/${projectId}/words/not-a-uuid`,
       });
-      // Returns 500 (no UUID validation) — should be 400
-      expect(res.statusCode).toBeGreaterThanOrEqual(400);
+      expect(res.statusCode).toBe(400);
     });
 
     it('16. GET /attributes/not-a-uuid returns an error (not a valid UUID)', async () => {
@@ -334,8 +342,7 @@ describe('Cross-Cutting Concerns', () => {
         method: 'GET',
         url: `/api/v1/projects/${projectId}/attributes/not-a-uuid`,
       });
-      // Returns 500 (no UUID validation) — should be 400
-      expect(res.statusCode).toBeGreaterThanOrEqual(400);
+      expect(res.statusCode).toBe(400);
     });
   });
 
@@ -346,8 +353,7 @@ describe('Cross-Cutting Concerns', () => {
         url: `/api/v1/projects/${projectId}/words`,
         payload: {},
       });
-      // Returns 500 (no null check) — should be 400
-      expect(res.statusCode).toBeGreaterThanOrEqual(400);
+      expect(res.statusCode).toBe(400);
     });
 
     it('18. POST /words with wrong type for attributeValues returns 400', async () => {
@@ -356,7 +362,7 @@ describe('Cross-Cutting Concerns', () => {
         url: `/api/v1/projects/${projectId}/words`,
         payload: { attributeValues: 'this should be an object' },
       });
-      expect(res.statusCode).toBeGreaterThanOrEqual(400);
+      expect(res.statusCode).toBe(400);
     });
 
     it('19. POST /attributes with missing name field returns 400', async () => {
@@ -379,8 +385,7 @@ describe('Cross-Cutting Concerns', () => {
   });
 
   describe('Concurrent unique constraint', () => {
-    it('21. two simultaneous words with same unique value — at most one succeeds', async () => {
-      // Create a unique (case_sensitive) attribute
+    it('21. simultaneous first uses of a unique value — exactly one succeeds', async () => {
       const attrRes = await inject(app, adminCookies, {
         method: 'POST',
         url: `/api/v1/projects/${projectId}/attributes`,
@@ -390,23 +395,13 @@ describe('Cross-Cutting Concerns', () => {
           uniqueMode: 'case_sensitive',
         },
       });
-      expect(attrRes.statusCode).toBeLessThan(300);
-      const attr = JSON.parse(attrRes.body);
-      const attrIdentifier = attr.identifier;
+      expect(attrRes.statusCode).toBe(200);
+      const { id: attrId, identifier: attrIdentifier } = JSON.parse(attrRes.body);
 
-      // Create the first word to establish the value
+      // No word holds the value yet, so every request passes a check made before writing.
       const sharedValue = uniqueName('dupevalue');
-      const firstWord = await createWord(app, adminCookies, projectId, {
-        word: uniqueName('firstuniqae'),
-        translation: 'first unique',
-        word_type: 'Noun',
-        [attrIdentifier]: sharedValue,
-      });
-      expect(firstWord.id).toBeDefined();
-
-      // Fire two simultaneous requests with the same unique value
-      const makePayload = () => ({
-        method: 'POST' as const,
+      const responses = await Promise.all(Array.from({ length: 5 }, () => inject(app, adminCookies, {
+        method: 'POST',
         url: `/api/v1/projects/${projectId}/words`,
         payload: {
           attributeValues: {
@@ -416,48 +411,29 @@ describe('Cross-Cutting Concerns', () => {
             [attrIdentifier]: sharedValue,
           },
         },
-      });
+      })));
 
-      const [res1, res2] = await Promise.all([
-        inject(app, adminCookies, makePayload()),
-        inject(app, adminCookies, makePayload()),
-      ]);
+      const statuses = responses.map((res) => res.statusCode).sort();
+      expect(statuses).toEqual([200, 400, 400, 400, 400]);
+      const loser = responses.find((res) => res.statusCode === 400)!;
+      expect(loser.json().errors[0].attributeId).toBe(attrId);
 
-      const statuses = [res1.statusCode, res2.statusCode].sort();
-      // Unique enforcement is at the application level (check-then-insert),
-      // so concurrent requests may both pass the check before either inserts.
-      // We verify at least one was attempted and completed without crashing.
-      const successes = statuses.filter((s) => s >= 200 && s < 300);
-      const errors = statuses.filter((s) => s >= 400);
-
-      // At minimum: if uniqueness is enforced via DB constraint, at most one
-      // succeeds. If it's app-level only, both may succeed. Either way, the
-      // server should not crash (no unexpected 500s).
-      expect(successes.length + errors.length).toBe(2);
-
-      // Verify sequential uniqueness works: after the above, creating another
-      // word with the same unique value should now fail (400 or 409).
-      const seqRes = await inject(app, adminCookies, {
+      const search = await inject(app, adminCookies, {
         method: 'POST',
-        url: `/api/v1/projects/${projectId}/words`,
-        payload: {
-          attributeValues: {
-            word: uniqueName('seqwordae'),
-            translation: 'sequential unique test',
-            word_type: 'Noun',
-            [attrIdentifier]: sharedValue,
-          },
-        },
+        url: `/api/v1/projects/${projectId}/words/search`,
+        payload: { conditions: { type: 'attribute', field: attrIdentifier, operator: 'equals', value: sharedValue } },
       });
-      expect(seqRes.statusCode).toBeGreaterThanOrEqual(400);
+      expect(search.json().total).toBe(1);
 
-      // Clean up
-      if (firstWord?.id) {
-        await inject(app, adminCookies, {
-          method: 'DELETE',
-          url: `/api/v1/projects/${projectId}/words/${firstWord.id}`,
-        });
-      }
+      const winner = responses.find((res) => res.statusCode === 200)!;
+      await inject(app, adminCookies, {
+        method: 'DELETE',
+        url: `/api/v1/projects/${projectId}/words/${winner.json().id}`,
+      });
+      await inject(app, adminCookies, {
+        method: 'DELETE',
+        url: `/api/v1/projects/${projectId}/attributes/${attrId}`,
+      });
     });
   });
 

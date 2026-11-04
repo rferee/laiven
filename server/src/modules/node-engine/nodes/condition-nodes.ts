@@ -1,5 +1,5 @@
 import type { NodeDefinition, NodeOutput } from '../types.js';
-import { asList, asString, graphemes, isEmptyValue, readNumber, valuesEqual } from '../coerce.js';
+import { asList, asString, graphemes, isEmptyValue, portOrConfig, readNumber, valuesEqual } from '../coerce.js';
 import { regexTest } from '../safe-regex.js';
 
 function oneOfNode(
@@ -122,7 +122,7 @@ const conditionNodes: NodeDefinition[] = [
       },
     ],
     execute: (node, inputs) => {
-      const compareValue = readNumber(inputs.value ?? node.data.value, 'Value');
+      const compareValue = readNumber(portOrConfig(inputs.value, node.data.value), 'Value');
       const operator = (inputs.operator ?? node.data.operator ?? 'equals') as string; // "operator" is a legacy port
       const len = graphemes(asString(inputs.input)).length;
 
@@ -154,7 +154,7 @@ const conditionNodes: NodeDefinition[] = [
       { key: 'flags', label: 'Flags', type: 'text', description: 'Optional, for example i. Unicode mode is always on.' },
     ],
     execute: (node, inputs, _context, runtime) => {
-      const pattern = asString(inputs.pattern ?? node.data.pattern);
+      const pattern = asString(portOrConfig(inputs.pattern, node.data.pattern));
       const flags = asString(node.data.flags);
       return { output: regexTest(pattern, flags, asString(inputs.input), runtime?.regexTimeoutMs) };
     },

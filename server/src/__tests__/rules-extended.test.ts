@@ -629,12 +629,12 @@ describe('Rules — Extended', () => {
       // Empty word => true branch; if_branch outputs (inputs.value ?? true) on true path
       const emptyResult = await testRule(rule.id, {});
       expect(emptyResult.pass).toBe(true);
-      expect(emptyResult.message).toContain('empty');
+      expect(emptyResult.message).toBe('Word is empty');
 
       // Non-empty word => false branch; if_branch outputs (inputs.value ?? false) on false path
       const nonEmptyResult = await testRule(rule.id, { word: 'hello' });
       // false path returns (value ?? false), and return_rule gets Boolean(false) => pass: false
-      expect(nonEmptyResult.message).toContain('not empty');
+      expect(nonEmptyResult.message).toBe('Word is not empty');
 
       await deleteRule(rule.id);
     });
@@ -748,15 +748,12 @@ describe('Rules — Extended', () => {
       // Delete the rule (soft delete)
       await deleteRule(rule.id);
 
-      // The rules list endpoint (which drives the word-rules view) should not
-      // include the deleted rule. Verify via the rules list with usage info.
-      const rulesRes = await inject(app, adminCookies, {
+      const linksRes = await inject(app, adminCookies, {
         method: 'GET',
-        url: `/api/v1/projects/${projectId}/rules`,
+        url: `/api/v1/projects/${projectId}/word-rules`,
       });
-      const allRules = rulesRes.json().items;
-      const found = allRules.some((r: any) => r.id === rule.id);
-      expect(found).toBe(false);
+      expect(linksRes.statusCode).toBe(200);
+      expect(linksRes.json().items.map((link: any) => link.ruleId)).not.toContain(rule.id);
     });
 
     it('30. deleting a rule removes it from derivative type applicability rules', async () => {
@@ -792,14 +789,12 @@ describe('Rules — Extended', () => {
       // Delete the rule (soft delete)
       await deleteRule(rule.id);
 
-      // Verify the rule no longer appears in the rules list
-      const rulesRes = await inject(app, adminCookies, {
+      const linksRes = await inject(app, adminCookies, {
         method: 'GET',
-        url: `/api/v1/projects/${projectId}/rules`,
+        url: `/api/v1/projects/${projectId}/derivative-types/${dtId}/applicability-rules`,
       });
-      const allRules = rulesRes.json().items;
-      const found = allRules.some((r: any) => r.id === rule.id);
-      expect(found).toBe(false);
+      expect(linksRes.statusCode).toBe(200);
+      expect(linksRes.json().items.map((link: any) => link.ruleId)).not.toContain(rule.id);
     });
   });
 
@@ -1000,5 +995,24 @@ describe('Rules — Extended', () => {
       });
       await deleteRule(rule.id);
     });
+  });
+});
+
+describe('Graphs over the size limit', () => {
+  const oversized = {
+    nodes: Array.from({ length: 1001 }, (_, i) => ({
+      id: `n${i}`, type: 'literal_value', position: { x: 0, y: 0 }, data: { value: 1 },
+    })),
+    edges: [],
+  };
+
+  it.each(['rules', 'builders'])('POST /%s refuses one, and saves nothing', async (path) => {
+    const url = `/api/v1/projects/${projectId}/${path}`;
+    const res = await inject(app, adminCookies, { method: 'POST', url, payload: { name: 'test-oversized', graph: oversized } });
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toContain('1001 nodes');
+
+    const list = await inject(app, adminCookies, { method: 'GET', url });
+    expect(list.json().items.map((item: any) => item.name)).not.toContain('test-oversized');
   });
 });

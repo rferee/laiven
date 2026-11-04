@@ -13,6 +13,7 @@ import type { ExecutionContext } from '../node-engine/types.js';
 import { createVersion } from '../versioning/service.js';
 import type { ChangeType } from '../versioning/service.js';
 import { notFound } from '../../utils/errors.js';
+import { toNfc } from '../../utils/unicode.js';
 import { isUuid } from '../../utils/validation.js';
 import { lockProjectConfig } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
@@ -39,7 +40,7 @@ const MAX_RELATIONS_PER_ATTRIBUTE = 1000;
 
 /** The form text is stored and compared in. */
 export function normalizeText(value: string): string {
-  return value.normalize('NFC').trim();
+  return toNfc(value).trim();
 }
 
 type NormalizedAttribute = { value: AttributeValue | null; error?: string };

@@ -518,6 +518,9 @@ describe('Search — Extended', () => {
     expect(res.statusCode).toBe(200);
     const body = res.json();
     expect(body.items.length).toBeGreaterThanOrEqual(1);
+    for (const item of body.items) {
+      expect(item.attributeValues.notes).toBeUndefined();
+    }
   });
 
   it('19. integer equals: syllable_count=2 → thalien', async () => {
@@ -739,10 +742,8 @@ describe('Search — Extended', () => {
     expect(res.statusCode).toBe(200);
     const body = res.json();
     // Only verb words have past_tense derivatives
-    const words = body.items.map((i: any) => i.attributeValues?.word ?? i.word);
-    for (const w of words) {
-      expect(['velara', 'shendara']).toContain(w);
-    }
+    const words = body.items.map((i: any) => i.attributeValues.word);
+    expect(new Set(words)).toEqual(new Set(['velara', 'shendara']));
   });
 
   /* ---------- Sorting ---------- */
@@ -868,5 +869,98 @@ describe('Search — Extended', () => {
     const body = res.json();
     expect(body.total).toBeGreaterThanOrEqual(5);
     expect(body.items.length).toBeGreaterThanOrEqual(5);
+  });
+});
+
+describe('Search — boolean attributes', () => {
+  let base: string;
+  const ids: Record<string, string> = {};
+
+  async function search(operator: string, value?: unknown) {
+    const res = await inject(app, adminCookies, {
+      method: 'POST',
+      url: `${base}/words/search`,
+      payload: { conditions: { logic: 'AND', children: [{ type: 'attribute', field: 'flag', operator, ...(value === undefined ? {} : { value }) }] } },
+    });
+    return res;
+  }
+
+  async function matches(operator: string, value?: unknown) {
+    const res = await search(operator, value);
+    expect(res.statusCode).toBe(200);
+    return res.json().items.map((word: any) => word.attributeValues.word).sort();
+  }
+
+  beforeAll(async () => {
+    const project = await inject(app, adminCookies, { method: 'POST', url: '/api/v1/projects', payload: { name: 'Boolean search' } });
+    base = `/api/v1/projects/${project.json().id}`;
+    for (const payload of [
+      { name: 'Word', identifier: 'word', type: 'string' },
+      { name: 'Flag', identifier: 'flag', type: 'boolean' },
+    ]) {
+      const res = await inject(app, adminCookies, { method: 'POST', url: `${base}/attributes`, payload });
+      expect(res.statusCode).toBe(200);
+    }
+    for (const [word, flag] of [['yes', true], ['no', false], ['unset', undefined]] as const) {
+      const attributeValues = flag === undefined ? { word } : { word, flag };
+      const res = await inject(app, adminCookies, { method: 'POST', url: `${base}/words`, payload: { attributeValues } });
+      expect(res.statusCode).toBe(200);
+      ids[word] = res.json().id;
+    }
+  });
+
+  // The driver used to turn the text 'true' into false, so True found the words storing false.
+  it.each([
+    [true, ['yes']],
+    ['true', ['yes']],
+    [false, ['no']],
+    ['false', ['no']],
+  ])('equals %j finds only the words storing that value', async (value, expected) => {
+    expect(await matches('equals', value)).toEqual(expected);
+  });
+
+  it('"is set" finds true and false, and "is not set" finds neither', async () => {
+    expect(await matches('is_not_empty')).toEqual(['no', 'yes']);
+    expect(await matches('is_empty')).toEqual(['unset']);
+  });
+
+  it('refuses a value that is not a boolean', async () => {
+    expect((await search('equals', 'maybe')).statusCode).toBe(400);
+  });
+
+  it('a word that gets a value moves between the filters', async () => {
+    const res = await inject(app, adminCookies, {
+      method: 'PUT',
+      url: `${base}/words/${ids.unset}`,
+      payload: { attributeValues: { word: 'unset', flag: true } },
+    });
+    expect(res.statusCode).toBe(200);
+
+    expect(await matches('equals', true)).toEqual(['unset', 'yes']);
+    expect(await matches('is_empty')).toEqual([]);
+  });
+});
+
+describe('Search — results follow writes', () => {
+  it('a repeated search reflects a delete and a create straight away', async () => {
+    const search = async () => {
+      const res = await inject(app, adminCookies, {
+        method: 'POST',
+        url: `/api/v1/projects/${projectId}/words/search`,
+        payload: { text: 'vanishword' },
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json().items.map((word: any) => word.id);
+    };
+    expect(await search()).toEqual([]);
+
+    const word = await createWord(app, adminCookies, projectId, {
+      word: 'vanishword', translation: 'gone soon', word_type: 'Noun',
+    });
+    expect(await search()).toEqual([word.id]);
+
+    const deleted = await inject(app, adminCookies, { method: 'DELETE', url: `/api/v1/projects/${projectId}/words/${word.id}` });
+    expect(deleted.statusCode).toBe(200);
+    expect(await search()).toEqual([]);
   });
 });

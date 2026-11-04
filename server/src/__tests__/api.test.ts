@@ -941,29 +941,12 @@ describe('Words', () => {
     expect(body.attributeValues.word).toBe('elendil');
 
     // "elendil" ends in consonant 'l' => "elendilarath"
-    expect(body.derivatives).toBeDefined();
-    if (body.derivatives && body.derivatives.length > 0) {
-      const pastTense = body.derivatives.find((d: any) => d.identifier === 'past_tense');
-      if (pastTense) {
-        expect(pastTense.value).toBe('elendilarath');
-      }
-    }
+    const pastTense = body.derivatives.find((d: any) => d.identifier === 'past_tense');
+    expect(pastTense.value).toBe('elendilarath');
   });
 
   it('PATCH .../words/:id/derivatives/:dtId sets derivative manually', async () => {
     // Look up the derivativeTypeId if we don't have it yet
-    if (!derivativeTypeId) {
-      const typesRes = await injectAs('admin', {
-        method: 'GET',
-        url: `/api/v1/projects/${eldarianProjectId}/derivative-types`,
-      });
-      const dtypes = typesRes.json().items;
-      const pastTenseType = dtypes.find((d: any) => d.identifier === 'past_tense');
-      if (pastTenseType) {
-        derivativeTypeId = pastTenseType.id;
-      }
-    }
-
     expect(derivativeTypeId).toBeDefined();
 
     const res = await injectAs('admin', {
@@ -1537,6 +1520,12 @@ describe('Word Rules', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().success).toBe(true);
+
+    const afterRes = await injectAs('admin', {
+      method: 'GET',
+      url: `/api/v1/projects/${eldarianProjectId}/word-rules`,
+    });
+    expect(afterRes.json().items.map((l: any) => l.id)).toEqual(reversed);
   });
 
   it('DELETE .../word-rules/:linkId removes the link', async () => {
@@ -1591,7 +1580,7 @@ describe('Live Validation', () => {
     expect(body.errors.length).toBeGreaterThan(0);
   });
 
-  it('ruleResults include touchedAttributes array', async () => {
+  it('ruleResults name the attributes the rule read', async () => {
     const res = await injectAs('admin', {
       method: 'POST',
       url: `/api/v1/projects/${eldarianProjectId}/words/validate`,
@@ -1606,12 +1595,10 @@ describe('Live Validation', () => {
     });
     expect(res.statusCode).toBe(200);
     const body = res.json();
-    // At least one rule result should exist
-    if (body.ruleResults.length > 0) {
-      for (const rr of body.ruleResults) {
-        expect(rr.touchedAttributes).toBeDefined();
-        expect(Array.isArray(rr.touchedAttributes)).toBe(true);
-      }
+    // The word editor marks these fields when the seeded vowel rule fails.
+    expect(body.ruleResults.length).toBeGreaterThan(0);
+    for (const rr of body.ruleResults) {
+      expect(rr.touchedAttributes).toEqual(['word']);
     }
   });
 });

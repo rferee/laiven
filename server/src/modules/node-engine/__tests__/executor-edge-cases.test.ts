@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { executeGraph as runGraph, executeRule, executeBuilder } from '../executor.js';
+import { validateGraph } from '../validate.js';
+import { MAX_EDGES, MAX_NODES, MAX_PATTERN_LENGTH, MAX_STRING_LENGTH } from '../limits.js';
+import { regexReplace, regexTest, RegexTimeoutError } from '../safe-regex.js';
 import type { GraphNode, GraphEdge, NodeGraph, ExecutionContext } from '../types.js';
 
 // Most node tests have no return node and look at what the last node produced,
@@ -542,26 +545,33 @@ describe('merge node', () => {
     expect(result.value).toBe('yes');
   });
 
-  it('both "true" and "false" connected via if_branch outputs the routed value', () => {
+  it.each([
+    [true, 'word-T'],
+    [false, 'word-F'],
+  ])('joins the arm of an if_branch that ran (condition %s)', (condition, expected) => {
     const graph = makeGraph(
       [
-        makeNode('cond', 'literal_value', { value: true }),
-        makeNode('tVal', 'literal_value', { value: 'truthy' }),
-        makeNode('fVal', 'literal_value', { value: 'falsy' }),
+        makeNode('cond', 'literal_value', { value: condition }),
+        makeNode('val', 'literal_value', { value: 'word' }),
         makeNode('branch', 'if_branch', {}),
+        makeNode('onTrue', 'append', { suffix: '-T' }),
+        makeNode('onFalse', 'append', { suffix: '-F' }),
         makeNode('merge', 'merge', {}),
         makeNode('ret', 'return_builder', {}),
       ],
       [
         makeEdge('cond', 'output', 'branch', 'condition'),
-        makeEdge('tVal', 'output', 'merge', 'true'),
-        makeEdge('fVal', 'output', 'merge', 'false'),
+        makeEdge('val', 'output', 'branch', 'value'),
+        makeEdge('branch', 'true', 'onTrue', 'input'),
+        makeEdge('branch', 'false', 'onFalse', 'input'),
+        makeEdge('onTrue', 'output', 'merge', 'true'),
+        makeEdge('onFalse', 'output', 'merge', 'false'),
         makeEdge('merge', 'output', 'ret', 'value'),
       ],
     );
     const result = executeBuilder(graph, emptyCtx());
-    // merge picks whichever input is non-null; both are connected so it picks one
-    expect(result.value === 'truthy' || result.value === 'falsy').toBe(true);
+    expect(result.status).toBe('ok');
+    expect(result.value).toBe(expected);
   });
 });
 
@@ -657,8 +667,9 @@ describe('variable_reference context edge cases', () => {
       },
     };
     const result = executeBuilder(graph, ctx);
-    // For constant variables, variable_reference returns items[0] = 'hello'
     expect(result.value).toBe('hello');
+    // return_builder stringifies, and String(['hello']) is 'hello' too, so look at the node.
+    expect(result.trace.find(step => step.nodeId === 'var')?.outputs.output).toBe('hello');
   });
 
   it('missing variable returns null (empty string through builder)', () => {
@@ -773,5 +784,131 @@ describe('Graph-level edge cases', () => {
       expect(entry.status).toBe('success');
       expect(entry.nodeType).toBeDefined();
     }
+  });
+});
+
+// A required rule that could not run must not count as passed: nothing would be validating.
+describe('a rule that cannot be evaluated fails closed', () => {
+  it('an unknown node upstream of return_rule is an error, not a pass', () => {
+    const graph = makeGraph(
+      [
+        makeNode('lit', 'literal_value', { value: true }),
+        makeNode('bad', 'no_such_node', {}),
+        makeNode('ret', 'return_rule', {}),
+      ],
+      [
+        makeEdge('lit', 'output', 'bad', 'input'),
+        makeEdge('bad', 'output', 'ret', 'pass'),
+      ],
+    );
+    const result = executeRule(graph, emptyCtx());
+    expect(result.status).toBe('error');
+    expect(result.pass).toBe(false);
+    expect(result.error).toContain('Unknown node type');
+  });
+
+  it('a node that throws for this word is an error, not a pass', () => {
+    const graph = makeGraph(
+      [
+        makeNode('word', 'attribute_input', { attributeIdentifier: 'word' }),
+        makeNode('pat', 'attribute_input', { attributeIdentifier: 'pattern' }),
+        makeNode('match', 'matches_pattern', {}),
+        makeNode('ret', 'return_rule', {}),
+      ],
+      [
+        makeEdge('word', 'output', 'match', 'input'),
+        makeEdge('pat', 'output', 'match', 'pattern'),
+        makeEdge('match', 'output', 'ret', 'pass'),
+      ],
+    );
+    const result = executeRule(graph, { ...emptyCtx(), attributeValues: { word: 'zzz', pattern: '(' } });
+    expect(result.status).toBe('error');
+    expect(result.pass).toBe(false);
+    expect(result.errorCode).toBe('node_error');
+    expect(result.failedNodes.map(node => node.nodeId)).toContain('match');
+  });
+
+  it('a rule with no return node is an error, not a pass', () => {
+    const result = executeRule(makeGraph([makeNode('lit', 'literal_value', { value: true })], []), emptyCtx());
+    expect(result.status).toBe('error');
+    expect(result.pass).toBe(false);
+    expect(result.errorCode).toBe('no_terminal');
+  });
+
+  it('a builder that fails has no value, rather than an empty one', () => {
+    const graph = makeGraph(
+      [
+        makeNode('word', 'attribute_input', { attributeIdentifier: 'word' }),
+        makeNode('bad', 'no_such_node', {}),
+        makeNode('ret', 'return_builder', {}),
+      ],
+      [
+        makeEdge('word', 'output', 'bad', 'input'),
+        makeEdge('bad', 'output', 'ret', 'value'),
+      ],
+    );
+    const result = executeBuilder(graph, { ...emptyCtx(), attributeValues: { word: 'zzz' } });
+    expect(result.status).toBe('error');
+    expect(result.value).toBeNull();
+  });
+});
+
+describe('limits on what a graph can make the server do', () => {
+  it('stops a catastrophically backtracking pattern', () => {
+    expect(() => regexTest('^(a+)+$', '', `${'a'.repeat(40)}!`)).toThrow(RegexTimeoutError);
+  });
+
+  it('stops a catastrophically backtracking replacement', () => {
+    expect(() => regexReplace('^(a+)+$', '', `${'a'.repeat(40)}!`, 'x')).toThrow(RegexTimeoutError);
+  });
+
+  it('a runaway pattern in a rule is an error, not a failed match', () => {
+    const graph = makeGraph(
+      [
+        makeNode('word', 'attribute_input', { attributeIdentifier: 'word' }),
+        makeNode('match', 'matches_pattern', { pattern: '^(a+)+$' }),
+        makeNode('ret', 'return_rule', {}),
+      ],
+      [
+        makeEdge('word', 'output', 'match', 'input'),
+        makeEdge('match', 'output', 'ret', 'pass'),
+      ],
+    );
+    const result = executeRule(graph, { ...emptyCtx(), attributeValues: { word: `${'a'.repeat(40)}!` } });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('took too long');
+  });
+
+  it('refuses a pattern over the length limit', () => {
+    expect(() => regexTest('a'.repeat(MAX_PATTERN_LENGTH + 1), '', 'a')).toThrow('exceeds the limit');
+    expect(regexTest('a'.repeat(MAX_PATTERN_LENGTH), '', 'a'.repeat(MAX_PATTERN_LENGTH))).toBe(true);
+  });
+
+  it('refuses a replacement that would grow past the output limit', () => {
+    const size = Math.ceil(Math.sqrt(MAX_STRING_LENGTH)) + 1;
+    expect(() => regexReplace('a', 'g', 'a'.repeat(size), 'b'.repeat(size))).toThrow('exceeds the limit');
+  });
+
+  it('accepts a graph at the size limits and refuses one above them', () => {
+    const nodes = (count: number) => Array.from({ length: count }, (_, i) => makeNode(`n${i}`, 'literal_value', { value: 1 }));
+    const edges = (count: number) => Array.from({ length: count }, (_, i) => ({
+      id: `e${i}`, source: 'n0', sourceHandle: 'output', target: 'n1', targetHandle: 'input',
+    }));
+
+    const tooManyNodes = validateGraph({ nodes: nodes(MAX_NODES + 1), edges: [] });
+    expect(tooManyNodes.errors.map(issue => issue.code)).toContain('too_large');
+    expect(validateGraph({ nodes: nodes(MAX_NODES), edges: [] }).errors.map(issue => issue.code)).not.toContain('too_large');
+
+    const tooManyEdges = validateGraph({ nodes: nodes(2), edges: edges(MAX_EDGES + 1) });
+    expect(tooManyEdges.errors.map(issue => issue.code)).toContain('too_large');
+    expect(validateGraph({ nodes: nodes(2), edges: edges(MAX_EDGES) }).errors.map(issue => issue.code)).not.toContain('too_large');
+  });
+
+  it('an oversized graph does not run', () => {
+    const graph = makeGraph(Array.from({ length: MAX_NODES + 1 }, (_, i) => makeNode(`n${i}`, 'literal_value', { value: 1 })), []);
+    const result = runGraph(graph, emptyCtx());
+    expect(result.success).toBe(false);
+    expect(result.errorCode).toBe('invalid_graph');
+    expect(result.trace).toHaveLength(0);
   });
 });

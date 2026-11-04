@@ -139,28 +139,22 @@ describe('Variables Extended', () => {
       dataType: 'string',
       items: [],
     });
-    // Should succeed with 0 items or reject — either is valid
-    expect([200, 400]).toContain(res.statusCode);
-    if (res.statusCode === 200) {
-      expect(body.items).toBeDefined();
-      expect(body.items.length).toBe(0);
-      await deleteVariable(body.id);
-    }
+    expect(res.statusCode).toBe(200);
+    expect(body.items).toEqual([]);
+    await deleteVariable(body.id);
   });
 
   // 7. Create array variable with items containing empty string values
-  it('should handle creating a variable with empty string item values', async () => {
+  it('should keep empty string item values', async () => {
     const { res, body } = await createVariable({
       name: 'VarTest-EmptyStringItems',
       kind: 'array',
       dataType: 'string',
       items: [{ value: '' }, { value: 'notempty' }, { value: '' }],
     });
-    // May succeed or reject empty strings — either is valid
-    expect([200, 400]).toContain(res.statusCode);
-    if (res.statusCode === 200) {
-      await deleteVariable(body.id);
-    }
+    expect(res.statusCode).toBe(200);
+    expect(body.items.map((item: { value: string }) => item.value)).toEqual(['', 'notempty', '']);
+    await deleteVariable(body.id);
   });
 
   // 8. Update variable kind from 'array' to 'constant'
@@ -383,6 +377,8 @@ describe('Variables Extended', () => {
     expect(testRes.statusCode).toBe(200);
     const testResult = JSON.parse(testRes.body);
     expect(testResult.pass).toBe(true);
+    // `equals` compares text, and String(['Eldarian']) is 'Eldarian' too, so look at the node.
+    expect(testResult.trace.find((step: any) => step.nodeId === 'v1').outputs.output).toBe('Eldarian');
 
     // Cleanup
     await inject(app, adminCookies, { method: 'DELETE', url: `/api/v1/projects/${projectId}/rules/${rule.id}` });

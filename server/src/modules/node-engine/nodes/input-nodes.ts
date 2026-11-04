@@ -1,11 +1,11 @@
 import type { NodeDefinition, VariableContext } from '../types.js';
-import { normalizeValue, ownGet, readNumber, referenceName } from '../coerce.js';
+import { normalizeValue, ownGet, readNumber, readWholeNumberText, referenceName } from '../coerce.js';
 
 // Variable items are stored as text, so they take their declared type here.
 function parseVariableItem(item: unknown, variable: VariableContext, name: string): unknown {
   if (variable.dataType === 'integer' && typeof item === 'string') {
-    const number = Number(item);
-    if (item.trim() === '' || !Number.isInteger(number)) {
+    const number = readWholeNumberText(item);
+    if (number === undefined) {
       throw new Error(`Variable "${name}" holds "${item.slice(0, 40)}", which is not a whole number`);
     }
     return number;
@@ -66,8 +66,10 @@ const inputNodes: NodeDefinition[] = [
 
       switch (valueType) {
         case 'integer': {
-          const n = readNumber(raw, 'Literal value');
-          if (!Number.isInteger(n)) throw new Error(`Literal value must be a whole number, got "${String(raw)}"`);
+          const n = typeof raw === 'string' && raw.trim() !== '' ? readWholeNumberText(raw) : readNumber(raw, 'Literal value');
+          if (n === undefined || (typeof n === 'number' && !Number.isSafeInteger(n))) {
+            throw new Error(`Literal value must be a whole number, got "${String(raw).slice(0, 40)}"`);
+          }
           return { output: n };
         }
         case 'boolean':

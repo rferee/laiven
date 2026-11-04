@@ -284,6 +284,7 @@ describe('Words — Extended', () => {
         payload: { text: 'velara' },
       });
       const searchBody = JSON.parse(searchRes.body);
+      expect(searchBody.items.map((w: any) => w.attributeValues.word)).toEqual(['velara']);
       seededWordId = searchBody.items[0].id;
 
       const searchRes2 = await inject(app, adminCookies, {
@@ -292,6 +293,7 @@ describe('Words — Extended', () => {
         payload: { text: 'thalien' },
       });
       const searchBody2 = JSON.parse(searchRes2.body);
+      expect(searchBody2.items.map((w: any) => w.attributeValues.word)).toEqual(['thalien']);
       secondSeededWordId = searchBody2.items[0].id;
 
       // Create single_relation attribute
@@ -377,7 +379,7 @@ describe('Words — Extended', () => {
 
       expect(word.id).toBeDefined();
       const relValue = word.attributeValues.test_multiple_relation;
-      expect(Array.isArray(relValue)).toBe(true);
+      expect(new Set(relValue)).toEqual(new Set([seededWordId, secondSeededWordId]));
       expect(relValue).toHaveLength(2);
     });
   });
@@ -418,8 +420,8 @@ describe('Words — Extended', () => {
       },
     });
 
-    // Negative syllable count may or may not be accepted — verify no 500
-    expect(res.statusCode).toBeLessThan(500);
+    expect(res.statusCode).toBe(200);
+    expect(res.json().attributeValues.syllable_count).toBe(-1);
   });
 
   it('16. accepts valid one_of option', async () => {
@@ -642,12 +644,11 @@ describe('Words — Extended', () => {
     const searchRes = await inject(app, adminCookies, {
       method: 'POST',
       url: `/api/v1/projects/${projectId}/words/search`,
-      payload: { query: 'xarionez' },
+      payload: { text: 'xarionez' },
     });
 
-    const searchBody = JSON.parse(searchRes.body);
-    const found = searchBody.items?.find((w: any) => w.id === word.id);
-    expect(found).toBeUndefined();
+    expect(searchRes.statusCode).toBe(200);
+    expect(JSON.parse(searchRes.body).items).toEqual([]);
   });
 
   it('26. newly created word has version with changeType "created"', async () => {

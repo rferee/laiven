@@ -2,6 +2,8 @@
 // rules live in one place. A "character" is a grapheme cluster, and all text
 // is compared and produced in NFC.
 
+import { toNfc } from '../../utils/unicode.js';
+
 const segmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 
@@ -12,18 +14,18 @@ export function graphemes(text: string): string[] {
 
 /** NFC-normalizes strings, including those inside lists. */
 export function normalizeValue(value: unknown): unknown {
-  if (typeof value === 'string') return value.normalize('NFC');
+  if (typeof value === 'string') return toNfc(value);
   if (Array.isArray(value)) return value.map(normalizeValue);
   return value;
 }
 
 export function asString(value: unknown): string {
   if (value === null || value === undefined) return '';
-  if (typeof value === 'string') return value.normalize('NFC');
+  if (typeof value === 'string') return toNfc(value);
   if (typeof value === 'object' && !Array.isArray(value)) {
     throw new Error('Expected text but received an object');
   }
-  return String(value).normalize('NFC');
+  return toNfc(String(value));
 }
 
 /** Reads a list port. A single value counts as a list of one. */
@@ -71,6 +73,27 @@ export function readNumber(value: unknown, label: string): number {
   const number = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
   if (!Number.isFinite(number)) throw new Error(`${label} must be a number, got "${describeValue(value)}"`);
   return number;
+}
+
+/**
+ * A configurable port's value. Configuration applies only while the port is not
+ * connected: a connected port that delivers null stays empty.
+ */
+export function portOrConfig(input: unknown, config: unknown): unknown {
+  return input === undefined ? config : input;
+}
+
+const WHOLE_NUMBER_TEXT = /^[+-]?\d+$/;
+
+/**
+ * Reads whole-number text. Beyond the range a number holds exactly, digits stay text:
+ * rounding would change the value, and two different numbers would compare equal.
+ */
+export function readWholeNumberText(text: string): number | string | undefined {
+  const number = Number(text);
+  if (text.trim() === '' || !Number.isInteger(number)) return undefined;
+  if (Number.isSafeInteger(number)) return number;
+  return WHOLE_NUMBER_TEXT.test(text.trim()) ? text.trim() : undefined;
 }
 
 /** Reads a count or index: a non-negative whole number. */
