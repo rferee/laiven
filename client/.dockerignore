@@ -1,8 +1,7 @@
 node_modules
 dist
 .env
-.env.local
-.env.*.local
+.env.*
 npm-debug.log*
 coverage
 .DS_Store

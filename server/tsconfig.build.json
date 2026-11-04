@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "declaration": false,
+    "declarationMap": false
+  },
+  "exclude": ["node_modules", "dist", "src/**/__tests__/**", "src/db/seeds/**", "src/db/disposable-db.ts"]
+}

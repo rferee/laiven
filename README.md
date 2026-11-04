@@ -31,9 +31,9 @@ Or use pre-built images from my GitLab instance and [docker-compose.deploy.yml](
 ### Backend (`server/`)
 
 - **Fastify 5** with TypeScript, auto-generated OpenAPI/Swagger docs at `/api/docs`.
-- **Drizzle ORM** on PostgreSQL 16 with `drizzle-kit push` for schema management.
+- **Drizzle ORM** on PostgreSQL 16, with committed SQL migrations applied at server startup.
 - **ioredis** with a custom session store adapter backing `@fastify/session`.
-- **bcryptjs** for password and API key hashing.
+- **bcryptjs** for password hashing; API keys are stored as HMAC-SHA-256 hashes.
 - **@fastify/rate-limit** for per-IP throttling.
 - **Vitest** for unit and integration tests.
 
@@ -49,8 +49,9 @@ Or use pre-built images from my GitLab instance and [docker-compose.deploy.yml](
 ### Infrastructure
 
 - `docker-compose.yml` — PostgreSQL + Redis for local development.
+- `docker-compose.test.yml` — throwaway PostgreSQL + Redis for the backend tests.
 - `docker-compose.deploy.yml` — deployment example for production.
-- `.gitlab-ci.yml` — CI pipeline with test + build stages.
+- `.gitlab-ci.yml` — type-checks, tests, and builds and publishes the images. It does not deploy.
 
 ---
 
@@ -193,17 +194,18 @@ Every UI capability is available through the API at `/api/v1/...`. Interactive O
 ### Prerequisites
 
 - Docker (for PostgreSQL and Redis)
-- Node.js 20+ and npm
+- Node.js 22+ and npm
 
 ### Local development
 
 ```bash
+cp .env.example .env
 sudo docker compose up -d
 
 cd server
 npm install
-npx drizzle-kit push --force
-npm run db:seed
+npm run db:migrate
+npm run db:seed    # refuses a non-empty database; npm run db:seed -- --reset wipes and reseeds it
 
 npm run dev        # → http://localhost:3001 (+ /api/docs)
 
@@ -218,6 +220,14 @@ Default credentials created by the seed:
 
 - **Email**: `admin@laiven.local`
 - **Password**: `admin123!`
+
+### Deployment
+
+- CI publishes `server` and `client` images under `$CI_REGISTRY_IMAGE`, tagged with the short commit SHA and the version, plus `latest` on `master`. Deploying them is a separate, manual step.
+- **HTTPS is required.** The server image defaults to `NODE_ENV=production`, where the session cookie is `Secure`. Over plain HTTP a login returns 200 but no cookie is stored, so the next request gets 401. Put a TLS-terminating proxy in front that sends `X-Forwarded-Proto: https`, or set `COOKIE_SECURE=false` only on a network you trust.
+- Set `TRUST_PROXY` to match the proxies in front of the server: `2` for an outer proxy plus the client image, `1` for the client image alone. `.env.example` explains the other values.
+- The server listens on `0.0.0.0:3001` and applies pending migrations at startup, with no backup step. `/api/health` reports whether PostgreSQL and Redis are reachable; `/api/health/live` only that the process is up.
+- The client image serves `client/dist` through Nginx on port 80 as a non-root user. `API_UPSTREAM` (default `laiven-server:3001`) is the server's `host:port` on the Docker network.
 
 ## Note
 
