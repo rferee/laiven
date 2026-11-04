@@ -61,6 +61,9 @@ LANGUAGE sql AS $$
 	WHERE cleaned.option <> ''
 $$;
 --> statement-breakpoint
+-- NFC can make text longer, at most three times over (U+FB2C), and rc2 stored one-of
+-- values as written, up to 500 characters. Nothing may be cut to fit.
+ALTER TABLE "word_attribute_values" ALTER COLUMN "one_of_value" SET DATA TYPE varchar(1500);--> statement-breakpoint
 -- Stored text goes through the same normalization as new writes (NFC, trimmed, and
 -- an empty string means no value). That covers one-of options together with the values
 -- spelled after them, so searches and uniqueness checks compare like with like. Existing

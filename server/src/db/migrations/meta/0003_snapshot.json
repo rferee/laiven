@@ -1142,7 +1142,7 @@
         },
         "email": {
           "name": "email",
-          "type": "varchar(255)",
+          "type": "varchar(600)",
           "primaryKey": false,
           "notNull": true
         },
@@ -1542,7 +1542,7 @@
         },
         "one_of_value": {
           "name": "one_of_value",
-          "type": "varchar(500)",
+          "type": "varchar(1500)",
           "primaryKey": false,
           "notNull": false
         }

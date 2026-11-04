@@ -8,6 +8,7 @@ import postgres from 'postgres';
 import { assertDisposableDatabaseUrl } from '../db/disposable-db.js';
 import { runMigrations } from '../db/migrate.js';
 import { env } from '../utils/env.js';
+import { emailSchema } from '../utils/users.js';
 
 // Migrations 0001 to 0004 rewrite production data. These run them for real, on a database
 // holding what 0.92.0-rc2 could leave behind, next to the suite's database, not in it.
@@ -312,6 +313,74 @@ describe('upgrading a 0.92.0-rc2 database', () => {
     // A restart applies nothing a second time.
     await migrate();
     await assertMigratedData(db, planted);
+  });
+
+  it('keeps long text whole, however much the repairs lengthen it', async () => {
+    const db = await createRc2Database('migrated');
+    const [project] = await db`INSERT INTO projects (name) VALUES ('Long') RETURNING id`;
+
+    // Lengths are the most rc2's columns held. NFC makes the first one character longer,
+    // and triples the second, the worst case in Unicode.
+    const grows = `${'x'.repeat(499)}\u0958`;
+    const triples = '\uFB2C'.repeat(500);
+    const options = [grows, triples];
+    const [attribute] = await db`
+      INSERT INTO attributes (project_id, name, identifier, type, options)
+      VALUES (${project.id}, 'Grown', 'grown', 'one_of', ${db.json(options)}) RETURNING id`;
+    const words: string[] = [];
+    for (const value of options) {
+      const [word] = await db`INSERT INTO words (project_id) VALUES (${project.id}) RETURNING id`;
+      await db`INSERT INTO word_attribute_values (word_id, attribute_id, one_of_value) VALUES (${word.id}, ${attribute.id}, ${value})`;
+      words.push(word.id);
+    }
+
+    const address = `${'a'.repeat(243)}@example.org`;
+    const addAccount = async (email: string, age: string) => (await db`
+      INSERT INTO users (email, display_name, password_hash, created_at)
+      VALUES (${email}, 'Twin', 'hash', now() - ${age}::interval) RETURNING id`)[0].id as string;
+    await addAccount(address, '9 days');
+    const renamedAccount = await addAccount(address.toUpperCase(), '1 day');
+
+    const key = 'k'.repeat(255);
+    const addKeyed = async (table: string, column: string, age: string) => {
+      const columns = { attributes: ', name, type', derivative_types: ', name', variables: '' }[table];
+      const values = { attributes: `, 'Keyed', 'string'`, derivative_types: `, 'Keyed'`, variables: '' }[table];
+      const [row] = await db.unsafe(
+        `INSERT INTO "${table}" (project_id, "${column}", created_at${columns})
+         VALUES ($1, $2, now() - $3::interval${values}) RETURNING id`,
+        [project.id, key, age],
+      );
+      return row.id as string;
+    };
+    const renamed: Array<[string, string, string, string]> = [];
+    for (const [table, column, open, close] of [
+      ['attributes', 'identifier', '_', ''],
+      ['derivative_types', 'identifier', '_', ''],
+      ['variables', 'name', ' (', ')'],
+    ]) {
+      await addKeyed(table, column, '9 days');
+      const id = await addKeyed(table, column, '1 day');
+      renamed.push([table, column, id, `${key}${open}${id.replaceAll('-', '').slice(0, 8)}${close}`]);
+    }
+
+    await migrate();
+
+    const stored = async (word: string) =>
+      (await db`SELECT one_of_value AS value FROM word_attribute_values WHERE word_id = ${word}`)[0].value as string;
+    expect(await stored(words[0])).toBe(grows.normalize('NFC'));
+    expect(await stored(words[1])).toBe(triples.normalize('NFC'));
+    expect([...(await stored(words[1]))].length).toBe(1500);
+    const [{ options: storedOptions }] = await db`SELECT options FROM attributes WHERE id = ${attribute.id}`;
+    expect(storedOptions).toEqual(options.map((option) => option.normalize('NFC')));
+
+    const [{ email }] = await db`SELECT email FROM users WHERE id = ${renamedAccount}`;
+    expect(email).toBe(`duplicate-${renamedAccount}-0-${address}`);
+    expect(emailSchema.parse(email)).toBe(email);
+
+    for (const [table, column, id, expected] of renamed) {
+      const [row] = await db.unsafe(`SELECT "${column}" AS key FROM "${table}" WHERE id = $1`, [id]);
+      expect(row.key).toBe(expected);
+    }
   });
 
   it('stops with nothing changed on a pushed schema that matches no migration', async () => {

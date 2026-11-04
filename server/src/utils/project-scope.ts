@@ -15,14 +15,16 @@ type ProjectScopedTable = PgTable & {
 
 /**
  * The one lock between a project's configuration and its words, held until the
- * transaction ends. Configuration changes take it exclusive (`configTransaction`), word
- * writes and generation take it shared (`wordTransaction`), so word writes still run
- * alongside each other. While it is held the attributes, graphs and variables a
- * transaction reads can't change, across all of its statements, and a check over stored
- * values in a configuration change can't miss a word still being saved.
+ * transaction ends. Configuration changes take it exclusive (`configTransaction`), and so
+ * does deleting a word (`wordDeletionTransaction`). Word writes and generation take it
+ * shared (`wordTransaction`), so word writes still run alongside each other. While it is
+ * held the attributes, graphs and variables a transaction reads can't change, across all
+ * of its statements, and a check over stored values in a configuration change can't miss
+ * a word still being saved.
  *
  * Order, to rule out deadlocks: this lock comes first in the transaction, before word
- * rows, unique value locks and version locks. Configuration changes lock no word rows.
+ * rows, unique value locks and version locks, and a shared holder never asks for it
+ * exclusive. Configuration changes lock no word rows, and a deletion only its own word.
  * A holder must not wait on another pool connection (use its `tx`, never `db`), because
  * every connection could be queueing for this lock.
  */

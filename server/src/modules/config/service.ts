@@ -7,7 +7,7 @@ import type { NodeGraph } from '../../db/schema/index.js';
 import { ApiError, badRequest } from '../../utils/errors.js';
 import { lockProjectConfig } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
-import { requiredString, uuid } from '../../utils/validation.js';
+import { requiredNfcString, uuid } from '../../utils/validation.js';
 import { validateGraph } from '../node-engine/index.js';
 import { referenceName } from '../node-engine/coerce.js';
 import type { ExecutionContext, GraphIssue } from '../node-engine/types.js';
@@ -101,8 +101,8 @@ export async function afterConfigChange(request: FastifyRequest, projectId: stri
 // ──────────────────────────────────────────────
 
 /** A display name, in the form it is stored and compared in. */
-export function configName(label = 'Name') {
-  return requiredString(label).transform((value) => value.normalize('NFC'));
+export function configName(label = 'Name', maxLength = 255) {
+  return requiredNfcString(label, maxLength);
 }
 
 /** Words and graphs key values by identifier in plain objects. */
@@ -119,9 +119,8 @@ export function slugify(name: string): string {
     .replace(/^_+|_+$/g, '');
 }
 
-/** An identifier given explicitly. */
-export const machineIdentifier = requiredString('Identifier')
-  .transform((value) => value.normalize('NFC'))
+/** An identifier given explicitly. Migration 0004 renames duplicates to as long as this. */
+export const machineIdentifier = requiredNfcString('Identifier', 300)
   .refine((value) => /^[\p{L}\p{M}\p{N}_-]+$/u.test(value), 'Identifier may only contain letters, digits, _ and -')
   .refine((value) => !isReservedIdentifier(value), 'This identifier is reserved');
 

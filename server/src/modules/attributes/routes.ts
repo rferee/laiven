@@ -8,19 +8,18 @@ import { requireProjectAccess } from '../../middleware/auth.js';
 import { ApiError, badRequest, conflict } from '../../utils/errors.js';
 import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { Transaction } from '../../utils/project-scope.js';
-import { projectParams, requiredString, uuid } from '../../utils/validation.js';
+import { projectParams, requiredNfcString, uuid } from '../../utils/validation.js';
 import {
   assertNotReferenced, assertSameIds, attributeRef, configName, configTransaction, displayOrder, entityParams,
   findGraphReferences, isReservedIdentifier, nextDisplayOrder, normalizedEnum, slugify, toApiEnum,
 } from '../config/service.js';
 import { createVersion, getVersionHistory } from '../versioning/service.js';
-import { loadProjectAttributes, normalizeText } from '../words/service.js';
+import { loadProjectAttributes, MAX_ONE_OF_LENGTH, normalizeText } from '../words/service.js';
 import type { Attribute } from '../words/service.js';
 
 const MAX_IDENTIFIER_LENGTH = 255;
 /** Leaves room for a `_2` suffix within the column. */
 const MAX_SLUG_LENGTH = MAX_IDENTIFIER_LENGTH - 15;
-const MAX_ONE_OF_LENGTH = 500;
 const MAX_REPORTED_VALUES = 5;
 
 const attributeType = normalizedEnum(
@@ -29,7 +28,7 @@ const attributeType = normalizedEnum(
 );
 const uniqueMode = normalizedEnum(['off', 'case_sensitive', 'case_insensitive'] as const, 'unique mode');
 const description = z.string({ invalid_type_error: 'Description must be a string' }).max(100_000, 'Description is too long');
-const options = z.array(requiredString('Option', MAX_ONE_OF_LENGTH).transform((value) => value.normalize('NFC')))
+const options = z.array(requiredNfcString('Option', MAX_ONE_OF_LENGTH))
   .max(1000, 'An attribute can have at most 1000 options')
   .transform((values) => [...new Set(values)]);
 

@@ -15,7 +15,8 @@ import {
   generateDerivatives, getInapplicableOverrides, getRegenerationStatus,
   getWordDerivativesResponse, getWordRelationsResponse, loadEnrichedWords, loadProjectAttributes,
   loadWordValues, lockProjectWord, lockUniqueValues, normalizeAttributeValues, normalizeText,
-  recordWordVersion, requestRegeneration, runWordValidation, saveAttributeValues, waitForRegeneration, wordTransaction,
+  recordWordVersion, requestRegeneration, runWordValidation, saveAttributeValues, waitForRegeneration,
+  wordDeletionTransaction, wordTransaction,
 } from './service.js';
 import type { Attribute, ValidationResult } from './service.js';
 
@@ -358,7 +359,7 @@ export async function wordRoutes(app: FastifyInstance) {
   }, async (request) => {
     const { projectId, id } = wordParams.parse(request.params);
 
-    const referenced = await wordTransaction(projectId, async (tx) => {
+    const referenced = await wordDeletionTransaction(projectId, async (tx) => {
       await lockProjectWord(tx, projectId, id);
       await tx.update(words).set({ deletedAt: new Date(), updatedAt: new Date() }).where(eq(words.id, id));
       await recordWordVersion(tx, projectId, id, request.userId!, 'deleted');

@@ -1011,7 +1011,7 @@
         },
         "email": {
           "name": "email",
-          "type": "varchar(255)",
+          "type": "varchar(600)",
           "primaryKey": false,
           "notNull": true
         },

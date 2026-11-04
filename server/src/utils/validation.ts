@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { toNfc } from './unicode.js';
 
 /**
  * Runtime input validation for routes: parse `request.body`, `request.params` and
@@ -31,12 +32,32 @@ export function isUuid(value: unknown): value is string {
   return uuid.safeParse(value).success;
 }
 
+/** Length as a varchar column counts it: characters, where JavaScript counts surrogates. */
+export function characterCount(value: string): number {
+  let count = 0;
+  for (const _ of value) count++;
+  return count;
+}
+
 /** A required string: trimmed, non-empty, and within the column's length. */
 export function requiredString(label: string, maxLength = 255) {
   return z.string({ required_error: `${label} is required`, invalid_type_error: `${label} must be a string` })
     .trim()
     .min(1, `${label} is required`)
-    .max(maxLength, `${label} must be at most ${maxLength} characters`);
+    .refine((value) => characterCount(value) <= maxLength, `${label} must be at most ${maxLength} characters`);
+}
+
+/**
+ * A required string stored in NFC, which can lengthen or shorten text, so the column's
+ * length applies after normalizing. The limit before it only keeps the work bounded.
+ */
+export function requiredNfcString(label: string, maxLength = 255) {
+  return z.string({ required_error: `${label} is required`, invalid_type_error: `${label} must be a string` })
+    .trim()
+    .min(1, `${label} is required`)
+    .max(maxLength * 4, `${label} must be at most ${maxLength} characters`)
+    .transform(toNfc)
+    .refine((value) => characterCount(value) <= maxLength, `${label} must be at most ${maxLength} characters`);
 }
 
 /** `?limit=` for list routes: a positive integer; values above `max` are clamped. */

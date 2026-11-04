@@ -1,6 +1,11 @@
 -- Graphs read attributes and derivatives by identifier, and variables by name. These
 -- became unique per project below, and may no longer be empty. Existing data is kept:
--- rows are renamed, never removed, and references follow where they can be determined.
+-- rows are renamed, never removed or shortened, and references follow where they can be
+-- determined. A rename adds a suffix to as many as 255 characters, so these columns grow
+-- first, and the application accepts the same length.
+ALTER TABLE "attributes" ALTER COLUMN "identifier" SET DATA TYPE varchar(300);--> statement-breakpoint
+ALTER TABLE "derivative_types" ALTER COLUMN "identifier" SET DATA TYPE varchar(300);--> statement-breakpoint
+ALTER TABLE "variables" ALTER COLUMN "name" SET DATA TYPE varchar(300);--> statement-breakpoint
 
 -- Rewrites one reference in a graph. Used only for the empty identifiers below.
 CREATE FUNCTION pg_temp.laiven_rewrite_empty_ref(graph jsonb, node_type text, data_key text, target text) RETURNS jsonb
@@ -63,7 +68,7 @@ BEGIN
 	LOOP
 		replacement := pg_temp.laiven_free_key(
 			table_name, key_column, entry.project_id, entry.id,
-			CASE WHEN entry.key = '' AND empty_stem IS NOT NULL THEN empty_stem ELSE left(entry.key, 240) END,
+			CASE WHEN entry.key = '' AND empty_stem IS NOT NULL THEN empty_stem ELSE entry.key END,
 			open_text, close_text
 		);
 		EXECUTE format('UPDATE %I SET %I = $1 WHERE id = $2', table_name, key_column) USING replacement, entry.id;

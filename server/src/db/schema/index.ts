@@ -71,7 +71,7 @@ export const users = pgTable('users', {
   id: uuid('id').primaryKey().defaultRandom(),
   // Stored normalized (trimmed, lowercase). Unique among active users only, so a
   // deactivated user's address can be used again.
-  email: varchar('email', { length: 255 }).notNull(),
+  email: varchar('email', { length: 600 }).notNull(),
   displayName: varchar('display_name', { length: 255 }).notNull(),
   passwordHash: varchar('password_hash', { length: 255 }).notNull(),
   role: userRoleEnum('role').notNull().default('user'),
@@ -126,7 +126,7 @@ export const attributes = pgTable('attributes', {
   id: uuid('id').primaryKey().defaultRandom(),
   projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
   name: varchar('name', { length: 255 }).notNull(),
-  identifier: varchar('identifier', { length: 255 }).notNull(),
+  identifier: varchar('identifier', { length: 300 }).notNull(),
   type: attributeTypeEnum('type').notNull(),
   required: boolean('required').notNull().default(false),
   uniqueMode: uniqueModeEnum('unique_mode').notNull().default('off'),
@@ -145,7 +145,7 @@ export const attributes = pgTable('attributes', {
 export const variables = pgTable('variables', {
   id: uuid('id').primaryKey().defaultRandom(),
   projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
-  name: varchar('name', { length: 255 }).notNull(),
+  name: varchar('name', { length: 300 }).notNull(),
   kind: variableKindEnum('kind').notNull().default('array'),
   dataType: variableDataTypeEnum('data_type').notNull().default('string'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -210,7 +210,7 @@ export const derivativeTypes = pgTable('derivative_types', {
   id: uuid('id').primaryKey().defaultRandom(),
   projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
   name: varchar('name', { length: 255 }).notNull(),
-  identifier: varchar('identifier', { length: 255 }).notNull(),
+  identifier: varchar('identifier', { length: 300 }).notNull(),
   required: boolean('required').notNull().default(false),
   builderId: uuid('builder_id').references(() => builders.id),
   displayOrder: integer('display_order').notNull().default(0),
@@ -271,7 +271,7 @@ export const wordAttributeValues = pgTable('word_attribute_values', {
   stringValue: text('string_value'),
   integerValue: integer('integer_value'),
   booleanValue: boolean('boolean_value'),
-  oneOfValue: varchar('one_of_value', { length: 500 }),
+  oneOfValue: varchar('one_of_value', { length: 1500 }),
 }, (table) => [
   index('wav_word_id_idx').on(table.wordId),
   index('wav_attribute_id_idx').on(table.attributeId),

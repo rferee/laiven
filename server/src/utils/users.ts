@@ -3,6 +3,9 @@ import type { users } from '../db/schema/index.js';
 
 const EMAIL_FORMAT = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/** The column's length, which fits every address migration 0001 kept or renamed. */
+export const MAX_EMAIL_LENGTH = 600;
+
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
@@ -12,7 +15,7 @@ export const emailSchema = z.string({ required_error: 'Email is required', inval
   .transform(normalizeEmail)
   .pipe(z.string()
     .min(1, 'Email is required')
-    .max(255, 'Email must be at most 255 characters')
+    .max(MAX_EMAIL_LENGTH, `Email must be at most ${MAX_EMAIL_LENGTH} characters`)
     .regex(EMAIL_FORMAT, 'Invalid email format'));
 
 /** The only representation of a user that leaves the server. */

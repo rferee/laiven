@@ -156,7 +156,7 @@
         },
         "identifier": {
           "name": "identifier",
-          "type": "varchar(255)",
+          "type": "varchar(300)",
           "primaryKey": false,
           "notNull": true
         },
@@ -626,7 +626,7 @@
         },
         "identifier": {
           "name": "identifier",
-          "type": "varchar(255)",
+          "type": "varchar(300)",
           "primaryKey": false,
           "notNull": true
         },
@@ -1186,7 +1186,7 @@
         },
         "email": {
           "name": "email",
-          "type": "varchar(255)",
+          "type": "varchar(600)",
           "primaryKey": false,
           "notNull": true
         },
@@ -1351,7 +1351,7 @@
         },
         "name": {
           "name": "name",
-          "type": "varchar(255)",
+          "type": "varchar(300)",
           "primaryKey": false,
           "notNull": true
         },
@@ -1608,7 +1608,7 @@
         },
         "one_of_value": {
           "name": "one_of_value",
-          "type": "varchar(500)",
+          "type": "varchar(1500)",
           "primaryKey": false,
           "notNull": false
         }

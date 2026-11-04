@@ -14,7 +14,7 @@ import { createVersion } from '../versioning/service.js';
 import type { ChangeType } from '../versioning/service.js';
 import { notFound } from '../../utils/errors.js';
 import { toNfc } from '../../utils/unicode.js';
-import { isUuid } from '../../utils/validation.js';
+import { characterCount, isUuid } from '../../utils/validation.js';
 import { lockProjectConfig } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
 
@@ -31,7 +31,8 @@ export type AttributeValues = Record<string, AttributeValue>;
 
 const MAX_INTEGER = 2147483647;
 const MIN_INTEGER = -2147483648;
-const MAX_ONE_OF_LENGTH = 500;
+/** The column's length. NFC can triple text, and rc2 stored 500 characters as written. */
+export const MAX_ONE_OF_LENGTH = 1500;
 const MAX_RELATIONS_PER_ATTRIBUTE = 1000;
 const RELATION_INSERT_BATCH = 5000;
 
@@ -73,7 +74,7 @@ export function normalizeAttributeValue(attr: Attribute, raw: unknown): Normaliz
       if (typeof raw !== 'string') return { value: null, error: `${attr.name} must be text` };
       const text = normalizeText(raw);
       if (!text) return { value: null };
-      if (text.length > MAX_ONE_OF_LENGTH) {
+      if (characterCount(text) > MAX_ONE_OF_LENGTH) {
         return { value: null, error: `${attr.name} must be at most ${MAX_ONE_OF_LENGTH} characters` };
       }
       const options = attr.options ?? [];
@@ -694,6 +695,19 @@ export function wordTransaction<T>(projectId: string, work: (tx: Transaction) =>
 }
 
 /**
+ * The transaction deleting a word. Other word writes check that the words they point at
+ * are live and then compute from them, and that check holds only until the word is
+ * deleted, so this waits for those to commit, which puts their relations in view of its
+ * search for incoming ones. Any that come later find the word gone.
+ */
+export function wordDeletionTransaction<T>(projectId: string, work: (tx: Transaction) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    await lockProjectConfig(tx, projectId, 'exclusive');
+    return work(tx);
+  });
+}
+
+/**
  * Locks a live word of this project until the transaction ends, or throws 404. Every
  * write to a word's attributes, derivatives or versions starts here, cascade batches
  * included, so state read after this call can't be overwritten by a concurrent writer.
@@ -781,10 +795,18 @@ export interface GenerationConfig {
   variables: Record<string, VariableContext>;
 }
 
+/**
+ * The derivatives a graph's result can depend on. Those are the inputs wired to anything,
+ * not only those reaching a return node: a node failing anywhere fails the whole graph
+ * (see `executeGraph`), so a dangling chain can still decide whether there is a result.
+ * An input with nothing wired to it reads its value and hands it to nobody.
+ */
 function derivativesReadBy(graph: NodeGraph): string[] {
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+  const wired = new Set(edges.map((edge) => edge?.source));
   return nodes
-    .filter((node) => node?.type === 'derivative_input')
+    .filter((node) => node?.type === 'derivative_input' && wired.has(node.id))
     .map((node) => referenceName(node.data?.derivativeIdentifier))
     .filter((identifier): identifier is string => identifier !== undefined);
 }
