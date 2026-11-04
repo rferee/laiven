@@ -21,6 +21,8 @@ export default defineConfig({
       DATABASE_URL: databaseUrl,
       REDIS_URL: redisUrl,
       SESSION_SECRET: 'laiven-test-session-secret-minimum-32-chars',
+      // Suites log in with wrong passwords repeatedly and the counter lives in Redis.
+      LOGIN_MAX_FAILURES: '100000',
     },
   },
 });

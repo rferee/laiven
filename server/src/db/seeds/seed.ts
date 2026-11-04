@@ -1,5 +1,6 @@
 import { db, closeDatabase } from '../connection.js';
 import { env } from '../../utils/env.js';
+import { isMainModule } from '../../utils/is-main.js';
 import { assertDisposableDatabaseUrl } from '../disposable-db.js';
 import {
   users,
@@ -636,12 +637,7 @@ export async function main({ reset = false }: { reset?: boolean } = {}) {
   console.log('--- Laiven seed: complete ---');
 }
 
-const isDirectRun =
-  process.argv[1] &&
-  (process.argv[1].endsWith('/seeds/seed.ts') ||
-    process.argv[1].endsWith('/seeds/seed.js'));
-
-if (isDirectRun) {
+if (isMainModule(import.meta.url)) {
   main({ reset: process.argv.includes('--reset') })
     .then(async () => {
       await closeDatabase();

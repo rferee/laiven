@@ -1,11 +1,41 @@
 import type { FastifyInstance } from 'fastify';
-import { eq, and, isNull, inArray } from 'drizzle-orm';
+import { eq, and, ilike, isNull, inArray, notExists, or } from 'drizzle-orm';
+import { z } from 'zod';
 import { db } from '../../db/connection.js';
 import { projects, projectMembers, users } from '../../db/schema/index.js';
 import { requireAuth, requireInstanceAdmin, requireProjectAccess } from '../../middleware/auth.js';
+import { conflict, isUniqueViolation, notFound } from '../../utils/errors.js';
+import { escapeLike, limitQuery, projectParams, requiredString, uuid } from '../../utils/validation.js';
 
-const validProjectRoles = ['project_admin', 'editor', 'viewer'] as const;
-type ProjectRole = typeof validProjectRoles[number];
+const projectRole = z.enum(['project_admin', 'editor', 'viewer'], {
+  message: 'Invalid role. Must be: project_admin, editor, or viewer',
+});
+
+const description = z.string({ invalid_type_error: 'Description must be a string' }).max(100_000, 'Description is too long');
+
+const createProjectBody = z.object({
+  name: requiredString('Project name'),
+  description: description.nullish(),
+});
+
+const updateProjectBody = z.object({
+  name: requiredString('Project name').optional(),
+  description: description.nullish(),
+});
+
+const memberParams = z.object({ projectId: uuid, userId: uuid });
+const addMemberBody = z.object({ userId: uuid, role: projectRole });
+const updateMemberBody = z.object({ role: projectRole });
+
+const MIN_CANDIDATE_SEARCH_LENGTH = 2;
+
+const memberCandidatesQuery = z.object({
+  search: z.string({ required_error: `search is required, at least ${MIN_CANDIDATE_SEARCH_LENGTH} characters` })
+    .trim()
+    .min(MIN_CANDIDATE_SEARCH_LENGTH, `search must be at least ${MIN_CANDIDATE_SEARCH_LENGTH} characters`)
+    .max(255),
+  limit: limitQuery(20, 50),
+});
 
 export async function projectRoutes(app: FastifyInstance) {
   // List projects accessible to current user
@@ -49,55 +79,40 @@ export async function projectRoutes(app: FastifyInstance) {
   app.post('/api/v1/projects', {
     schema: { tags: ['Projects'] },
     preHandler: [requireInstanceAdmin],
-  }, async (request, reply) => {
-    const { name, description } = request.body as { name: string; description?: string };
+  }, async (request) => {
+    const { name, description } = createProjectBody.parse(request.body);
 
-    if (!name) {
-      return reply.status(400).send({ error: 'Project name is required' });
-    }
+    return db.transaction(async (tx) => {
+      const [project] = await tx.insert(projects).values({
+        name,
+        description: description || null,
+        createdBy: request.userId!,
+      }).returning();
 
-    const [project] = await db.insert(projects).values({
-      name,
-      description: description || null,
-      createdBy: request.userId!,
-    }).returning();
+      // Auto-add creator as project admin
+      await tx.insert(projectMembers).values({
+        projectId: project.id,
+        userId: request.userId!,
+        role: 'project_admin',
+      });
 
-    // Auto-add creator as project admin
-    await db.insert(projectMembers).values({
-      projectId: project.id,
-      userId: request.userId!,
-      role: 'project_admin',
+      return project;
     });
-
-    return project;
   });
 
   // Get project
   app.get('/api/v1/projects/:projectId', {
     schema: { tags: ['Projects'] },
-    preHandler: [requireAuth],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
+    preHandler: [requireProjectAccess('viewer')],
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
 
     const project = await db.query.projects.findFirst({
       where: and(eq(projects.id, projectId), isNull(projects.deletedAt)),
     });
 
     if (!project) {
-      return reply.status(404).send({ error: 'Project not found' });
-    }
-
-    // Check access
-    if (request.userRole !== 'instance_admin') {
-      const membership = await db.query.projectMembers.findFirst({
-        where: and(
-          eq(projectMembers.projectId, projectId),
-          eq(projectMembers.userId, request.userId!),
-        ),
-      });
-      if (!membership) {
-        return reply.status(403).send({ error: 'No access to this project' });
-      }
+      throw notFound('Project not found');
     }
 
     return project;
@@ -106,12 +121,12 @@ export async function projectRoutes(app: FastifyInstance) {
   // Update project
   app.patch('/api/v1/projects/:projectId', {
     schema: { tags: ['Projects'] },
-    preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
-    const updates = request.body as { name?: string; description?: string };
-    const setValues: Record<string, unknown> = { updatedAt: new Date() };
-    if (updates.name) setValues.name = updates.name;
+    preHandler: [requireProjectAccess('project_admin')],
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
+    const updates = updateProjectBody.parse(request.body);
+    const setValues: Partial<typeof projects.$inferInsert> = { updatedAt: new Date() };
+    if (updates.name !== undefined) setValues.name = updates.name;
     if (updates.description !== undefined) setValues.description = updates.description;
 
     const [updated] = await db.update(projects)
@@ -120,7 +135,7 @@ export async function projectRoutes(app: FastifyInstance) {
       .returning();
 
     if (!updated) {
-      return reply.status(404).send({ error: 'Project not found' });
+      throw notFound('Project not found');
     }
 
     return updated;
@@ -130,8 +145,8 @@ export async function projectRoutes(app: FastifyInstance) {
   app.delete('/api/v1/projects/:projectId', {
     schema: { tags: ['Projects'] },
     preHandler: [requireInstanceAdmin],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
 
     const [project] = await db.update(projects)
       .set({ deletedAt: new Date() })
@@ -139,7 +154,7 @@ export async function projectRoutes(app: FastifyInstance) {
       .returning();
 
     if (!project) {
-      return reply.status(404).send({ error: 'Project not found' });
+      throw notFound('Project not found');
     }
 
     return { success: true };
@@ -148,9 +163,9 @@ export async function projectRoutes(app: FastifyInstance) {
   // List project members
   app.get('/api/v1/projects/:projectId/members', {
     schema: { tags: ['Projects'] },
-    preHandler: [requireAuth],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
+    preHandler: [requireProjectAccess('viewer')],
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
 
     const members = await db.select({
       userId: projectMembers.userId,
@@ -161,58 +176,75 @@ export async function projectRoutes(app: FastifyInstance) {
     })
     .from(projectMembers)
     .innerJoin(users, eq(projectMembers.userId, users.id))
-    .where(eq(projectMembers.projectId, projectId));
+    .where(and(eq(projectMembers.projectId, projectId), isNull(users.deletedAt)));
 
     return { items: members };
+  });
+
+  // Find users to add as members. Project admins can't read the instance's user
+  // directory, so this answers searches only and never lists everyone.
+  app.get('/api/v1/projects/:projectId/member-candidates', {
+    schema: { tags: ['Projects'] },
+    preHandler: [requireProjectAccess('project_admin')],
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
+    const { search, limit } = memberCandidatesQuery.parse(request.query);
+    const pattern = `%${escapeLike(search)}%`;
+
+    const candidates = await db.select({
+      id: users.id,
+      email: users.email,
+      displayName: users.displayName,
+    })
+      .from(users)
+      .where(and(
+        isNull(users.deletedAt),
+        or(ilike(users.email, pattern), ilike(users.displayName, pattern)),
+        notExists(db.select({ id: projectMembers.id })
+          .from(projectMembers)
+          .where(and(eq(projectMembers.projectId, projectId), eq(projectMembers.userId, users.id)))),
+      ))
+      .orderBy(users.email)
+      .limit(limit);
+
+    return { items: candidates };
   });
 
   // Add member
   app.post('/api/v1/projects/:projectId/members', {
     schema: { tags: ['Projects'] },
-    preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
-    const { userId, role } = request.body as { userId: string; role: string };
+    preHandler: [requireProjectAccess('project_admin')],
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
+    const { userId, role } = addMemberBody.parse(request.body);
 
-    if (!validProjectRoles.includes(role as ProjectRole)) {
-      return reply.status(400).send({ error: 'Invalid role. Must be: project_admin, editor, or viewer' });
-    }
-
-    // Check if already a member
-    const existing = await db.query.projectMembers.findFirst({
-      where: and(
-        eq(projectMembers.projectId, projectId),
-        eq(projectMembers.userId, userId),
-      ),
+    const user = await db.query.users.findFirst({
+      columns: { id: true },
+      where: and(eq(users.id, userId), isNull(users.deletedAt)),
     });
-
-    if (existing) {
-      return reply.status(409).send({ error: 'User is already a member of this project' });
+    if (!user) {
+      throw notFound('User not found');
     }
 
-    const [member] = await db.insert(projectMembers).values({
-      projectId,
-      userId,
-      role: role as ProjectRole,
-    }).returning();
-
-    return member;
+    try {
+      const [member] = await db.insert(projectMembers).values({ projectId, userId, role }).returning();
+      return member;
+    } catch (err) {
+      if (isUniqueViolation(err)) throw conflict('User is already a member of this project');
+      throw err;
+    }
   });
 
   // Change member role
   app.patch('/api/v1/projects/:projectId/members/:userId', {
     schema: { tags: ['Projects'] },
-    preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId, userId } = request.params as { projectId: string; userId: string };
-    const { role } = request.body as { role: string };
-
-    if (!validProjectRoles.includes(role as ProjectRole)) {
-      return reply.status(400).send({ error: 'Invalid role. Must be: project_admin, editor, or viewer' });
-    }
+    preHandler: [requireProjectAccess('project_admin')],
+  }, async (request) => {
+    const { projectId, userId } = memberParams.parse(request.params);
+    const { role } = updateMemberBody.parse(request.body);
 
     const [updated] = await db.update(projectMembers)
-      .set({ role: role as ProjectRole })
+      .set({ role })
       .where(and(
         eq(projectMembers.projectId, projectId),
         eq(projectMembers.userId, userId),
@@ -220,7 +252,7 @@ export async function projectRoutes(app: FastifyInstance) {
       .returning();
 
     if (!updated) {
-      return reply.status(404).send({ error: 'Member not found' });
+      throw notFound('Member not found');
     }
 
     return updated;
@@ -229,9 +261,9 @@ export async function projectRoutes(app: FastifyInstance) {
   // Remove member
   app.delete('/api/v1/projects/:projectId/members/:userId', {
     schema: { tags: ['Projects'] },
-    preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId, userId } = request.params as { projectId: string; userId: string };
+    preHandler: [requireProjectAccess('project_admin')],
+  }, async (request) => {
+    const { projectId, userId } = memberParams.parse(request.params);
 
     const [deleted] = await db.delete(projectMembers)
       .where(and(
@@ -241,7 +273,7 @@ export async function projectRoutes(app: FastifyInstance) {
       .returning();
 
     if (!deleted) {
-      return reply.status(404).send({ error: 'Member not found' });
+      throw notFound('Member not found');
     }
 
     return { success: true };

@@ -8,6 +8,20 @@
       "when": 1775938224043,
       "tag": "0000_thick_ghost_rider",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1793808737856,
+      "tag": "0001_identity_and_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1793808939450,
+      "tag": "0002_api_key_expiry",
+      "breakpoints": true
     }
   ]
 }

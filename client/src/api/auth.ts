@@ -23,6 +23,7 @@ export interface ApiKey {
   keyPrefix: string;
   projectId: string | null;
   role: string | null;
+  expiresAt?: string | null;
   createdAt: string;
   lastUsedAt: string | null;
 }
@@ -35,6 +36,7 @@ export interface CreateApiKeyData {
   name: string;
   projectId?: string;
   role?: string;
+  expiresAt?: string;
 }
 
 export async function checkSetupStatus(): Promise<SetupStatus> {

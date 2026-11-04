@@ -46,8 +46,7 @@ describe('Projects — Extended', () => {
       url: '/api/v1/projects',
       payload: { name: longName },
     });
-    // Returns 500 (DB constraint) — should be 400 with proper input validation
-    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(res.statusCode).toBe(400);
   });
 
   it('3. Create project with special characters in name', async () => {
@@ -96,32 +95,29 @@ describe('Projects — Extended', () => {
     });
     expect(getRes.statusCode).toBe(404);
 
-    // Verify attributes endpoint: the project access middleware still works
-    // (instance_admin bypasses membership check, but attributes query uses projectId
-    // which still references the deleted project — items may be empty or endpoint works)
+    // Nested routes are gone with the project, for instance admins too
     const attrsRes = await inject(app, adminCookies, {
       method: 'GET',
       url: `/api/v1/projects/${newProjectId}/attributes`,
     });
-    // Instance admin can still hit the endpoint (200) but items should be empty
-    // because the attribute was cascade-soft-deleted or the project is gone
-    expect(attrsRes.statusCode).toBe(200);
-    const attrs = attrsRes.json();
-    // The attribute should no longer be returned (project was deleted)
-    // Cascade delete on project removes members; attributes may still exist but
-    // belong to a soft-deleted project. Verify items are empty or at most the attr.
-    expect(attrs.items).toBeDefined();
+    expect(attrsRes.statusCode).toBe(404);
+
+    const newAttrRes = await inject(app, adminCookies, {
+      method: 'POST',
+      url: `/api/v1/projects/${newProjectId}/attributes`,
+      payload: { name: 'Too Late', type: 'string' },
+    });
+    expect(newAttrRes.statusCode).toBe(404);
   });
 
-  it('5. Add member who is a non-existent user ID triggers FK constraint error', async () => {
+  it('5. Add member who is a non-existent user ID returns 404', async () => {
     const fakeUserId = randomUUID();
     const res = await inject(app, adminCookies, {
       method: 'POST',
       url: `/api/v1/projects/${projectId}/members`,
       payload: { userId: fakeUserId, role: 'viewer' },
     });
-    // Returns 500 (FK violation) — should be 400/404 with proper user existence check
-    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect(res.statusCode).toBe(404);
   });
 
   it('6. Remove yourself from project — project_admin removes themselves', async () => {

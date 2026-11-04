@@ -18,6 +18,12 @@ export interface ProjectMember {
   joinedAt: string;
 }
 
+export interface MemberCandidate {
+  id: string;
+  email: string;
+  displayName: string;
+}
+
 export interface CreateProjectData {
   name: string;
   description?: string;
@@ -59,6 +65,12 @@ export async function deleteProject(id: string): Promise<void> {
 
 export async function getProjectMembers(id: string): Promise<{ items: ProjectMember[] }> {
   const { data } = await apiClient.get(`/projects/${id}/members`);
+  return data;
+}
+
+// `search` needs at least 2 characters; project admins can't list all users.
+export async function searchMemberCandidates(projectId: string, search: string): Promise<{ items: MemberCandidate[] }> {
+  const { data } = await apiClient.get(`/projects/${projectId}/member-candidates`, { params: { search } });
   return data;
 }
 

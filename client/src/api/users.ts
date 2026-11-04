@@ -22,9 +22,18 @@ export interface UpdateUserData {
   role?: 'instance_admin' | 'user';
 }
 
+// The admin screens work on the whole list, so this follows the cursor to the end.
 export async function getUsers(): Promise<{ items: UserRecord[]; nextCursor: string | null }> {
-  const { data } = await apiClient.get('/users');
-  return data;
+  const items: UserRecord[] = [];
+  let cursor: string | null = null;
+  do {
+    const response: { data: { items: UserRecord[]; nextCursor: string | null } } = await apiClient.get('/users', {
+      params: { limit: 100, ...(cursor ? { cursor } : {}) },
+    });
+    items.push(...response.data.items);
+    cursor = response.data.nextCursor;
+  } while (cursor);
+  return { items, nextCursor: null };
 }
 
 export async function getUser(id: string): Promise<UserRecord> {

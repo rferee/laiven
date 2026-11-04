@@ -1,115 +1,126 @@
 import type { FastifyInstance } from 'fastify';
-import { eq, and, isNull } from 'drizzle-orm';
+import { eq, and, isNull, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { db } from '../../db/connection.js';
-import { users, apiKeys, projectMembers } from '../../db/schema/index.js';
-import bcrypt from 'bcryptjs';
-import { requireAuth } from '../../middleware/auth.js';
+import { users, apiKeys, projects, projectMembers } from '../../db/schema/index.js';
+import { establishSession, requireAuth, requireSession, SESSION_COOKIE_NAME } from '../../middleware/auth.js';
 import { generateApiKey } from '../../utils/api-key.js';
+import { badRequest, forbidden, notFound, unauthorized } from '../../utils/errors.js';
+import { hashPassword, passwordSchema, verifyPassword } from '../../utils/password.js';
+import { credentialRateLimit, interactiveRateLimit } from '../../utils/rate-limit.js';
+import { emailSchema, normalizeEmail, toPublicUser } from '../../utils/users.js';
+import { idParams, requiredString, uuid } from '../../utils/validation.js';
+import { clearLoginAttempts, reserveLoginAttempt } from './login-throttle.js';
 
-const VALID_PROJECT_ROLES = ['viewer', 'editor', 'project_admin'] as const;
-type ProjectRole = typeof VALID_PROJECT_ROLES[number];
+// Arbitrary constant identifying the first-admin setup lock.
+const SETUP_LOCK_ID = 7236402;
 
-// A valid bcrypt hash of a placeholder string. Used to equalize timing between
-// the "user not found" and "wrong password" branches of login, so an attacker
-// can't probe which emails exist based on response latency.
-const DUMMY_PASSWORD_HASH = bcrypt.hashSync('timing-equalizer', 10);
+const setupBody = z.object({
+  email: emailSchema,
+  displayName: requiredString('Display name'),
+  password: passwordSchema(),
+});
+
+// Login only checks the shape. Format and length rules apply when a password or
+// address is set, and older accounts may predate them.
+const loginBody = z.object({
+  email: z.string({ required_error: 'Email is required', invalid_type_error: 'Email must be a string' })
+    .max(320, 'Email is too long').transform(normalizeEmail),
+  password: z.string({ required_error: 'Password is required', invalid_type_error: 'Password must be a string' })
+    .max(1024, 'Password is too long'),
+});
+
+const profileBody = z.object({
+  displayName: requiredString('Display name').optional(),
+  currentPassword: z.string({ invalid_type_error: 'Current password must be a string' }).optional(),
+  newPassword: passwordSchema('New password').optional(),
+});
+
+const createApiKeyBody = z.object({
+  name: requiredString('Name'),
+  expiresAt: z.string().datetime({ offset: true, message: 'expiresAt must be an ISO 8601 date-time' })
+    .transform((value) => new Date(value))
+    .refine((value) => value.getTime() > Date.now(), 'expiresAt must be in the future')
+    .optional(),
+  projectId: uuid.nullish(),
+  role: z.enum(['viewer', 'editor', 'project_admin'], { message: 'Invalid role' }).nullish(),
+}).strict('Only name, expiresAt, projectId and role are accepted')
+  .refine((body) => !body.projectId === !body.role, 'projectId and role must be provided together, or both omitted');
+
+async function anyUserExists(): Promise<boolean> {
+  const [user] = await db.select({ id: users.id }).from(users).limit(1);
+  return user !== undefined;
+}
 
 export async function authRoutes(app: FastifyInstance) {
+  // Check if setup is needed (no users exist)
   app.get('/api/v1/auth/setup-status', {
     schema: { tags: ['Auth'] },
-  }, async () => {
-    const userCount = await db.select().from(users).limit(1);
-    return { needsSetup: userCount.length === 0 };
-  });
+  }, async () => ({ needsSetup: !(await anyUserExists()) }));
 
-  // Wrapped in a transaction to prevent TOCTOU race where two concurrent
-  // requests both see zero users and both try to insert an admin.
+  // First-run setup — create initial admin
   app.post('/api/v1/auth/setup', {
     schema: { tags: ['Auth'] },
-  }, async (request, reply) => {
-    const { email, displayName, password } = request.body as {
-      email: string; displayName: string; password: string;
-    };
+    config: { rateLimit: credentialRateLimit },
+  }, async (request) => {
+    const { email, displayName, password } = setupBody.parse(request.body);
 
-    if (!email || !displayName || !password) {
-      return reply.status(400).send({ error: 'Email, display name, and password are required' });
+    // Cheap check first: after setup this route must not cost a bcrypt run.
+    if (await anyUserExists()) {
+      throw badRequest('Setup already completed');
     }
 
-    if (password.length < 8) {
-      return reply.status(400).send({ error: 'Password must be at least 8 characters' });
-    }
+    const passwordHash = await hashPassword(password);
 
-    const passwordHash = await bcrypt.hash(password, 12);
+    // The lock serializes concurrent setups, so only the first sees an empty table.
+    const user = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${SETUP_LOCK_ID})`);
 
-    try {
-      const user = await db.transaction(async (tx) => {
-        const userCount = await tx.select().from(users).limit(1);
-        if (userCount.length > 0) {
-          throw new Error('SETUP_ALREADY_COMPLETE');
-        }
-
-        const [created] = await tx.insert(users).values({
-          email,
-          displayName,
-          passwordHash,
-          role: 'instance_admin',
-        }).returning();
-
-        return created;
-      });
-
-      const session = request.session;
-      if (session) session.userId = user.id;
-
-      return {
-        id: user.id,
-        email: user.email,
-        displayName: user.displayName,
-        role: user.role,
-      };
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : '';
-      // Handle both our explicit check and a DB unique-constraint race
-      if (message === 'SETUP_ALREADY_COMPLETE' || message.includes('unique') || message.includes('duplicate')) {
-        return reply.status(400).send({ error: 'Setup already completed' });
+      const [existing] = await tx.select({ id: users.id }).from(users).limit(1);
+      if (existing) {
+        throw badRequest('Setup already completed');
       }
-      throw err;
-    }
-  });
 
-  app.post('/api/v1/auth/login', {
-    schema: { tags: ['Auth'] },
-    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
-  }, async (request, reply) => {
-    const { email, password } = request.body as { email: string; password: string };
+      const [created] = await tx.insert(users).values({
+        email,
+        displayName,
+        passwordHash,
+        role: 'instance_admin',
+      }).returning();
 
-    const user = await db.query.users.findFirst({
-      where: and(eq(users.email, email), isNull(users.deletedAt)),
+      return created;
     });
 
-    // Always run bcrypt.compare so response time doesn't reveal whether the
-    // email exists. When the user is missing, compare against a dummy hash.
-    const hashToCheck = user?.passwordHash ?? DUMMY_PASSWORD_HASH;
-    const passwordMatches = await bcrypt.compare(password, hashToCheck);
-
-    if (!user || !passwordMatches) {
-      return reply.status(401).send({ error: 'Invalid email or password' });
-    }
-
-    const session = request.session;
-    if (session) session.userId = user.id;
-
-    return {
-      id: user.id,
-      email: user.email,
-      displayName: user.displayName,
-      role: user.role,
-    };
+    await establishSession(request, user);
+    return toPublicUser(user);
   });
 
-  // Awaits the session destroy callback so the Redis record is removed
-  // before the 200 response goes out — otherwise the session stays valid
-  // for subsequent /auth/me calls while destroy() is still in-flight.
+  // Login
+  app.post('/api/v1/auth/login', {
+    schema: { tags: ['Auth'] },
+    config: { rateLimit: credentialRateLimit },
+  }, async (request) => {
+    const { email, password } = loginBody.parse(request.body);
+
+    await reserveLoginAttempt(email);
+
+    const user = await db.query.users.findFirst({
+      where: and(sql`lower(${users.email}) = ${email}`, isNull(users.deletedAt)),
+    });
+
+    if (!await verifyPassword(password, user?.passwordHash) || !user) {
+      throw unauthorized('Invalid email or password');
+    }
+
+    await clearLoginAttempts(email);
+    await establishSession(request, user);
+    return toPublicUser(user);
+  });
+
+  // Logout — properly awaits the session destroy callback so the Redis
+  // record is removed *before* the 200 response goes out. Previously the
+  // response was sent while destroy() was still in-flight, leaving the
+  // session valid for subsequent /auth/me calls.
   app.post('/api/v1/auth/logout', {
     schema: { tags: ['Auth'] },
   }, async (request, reply) => {
@@ -117,129 +128,81 @@ export async function authRoutes(app: FastifyInstance) {
     if (!session || typeof session.destroy !== 'function') {
       return { success: true };
     }
-    await new Promise<void>((resolve, reject) => {
-      session.destroy((err: Error | null) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
+    await session.destroy();
     // Clear the cookie client-side as well so it can't be reused.
-    reply.clearCookie('sessionId', { path: '/' });
+    reply.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
     return { success: true };
   });
 
+  // Current user
   app.get('/api/v1/auth/me', {
     schema: { tags: ['Auth'] },
+    config: { rateLimit: interactiveRateLimit },
     preHandler: [requireAuth],
-  }, async (request, reply) => {
-    if (!request.userId) {
-      return reply.status(401).send({ error: 'Unauthorized' });
-    }
-    const user = await db.query.users.findFirst({
-      where: eq(users.id, request.userId),
-    });
-    if (!user) {
-      return reply.status(401).send({ error: 'Unauthorized' });
-    }
+  }, async (request) => toPublicUser(request.authUser!));
 
-    return {
-      id: user.id,
-      email: user.email,
-      displayName: user.displayName,
-      role: user.role,
-    };
-  });
-
+  // Update own profile (display name and/or password)
   app.patch('/api/v1/auth/profile', {
     schema: { tags: ['Auth'] },
     preHandler: [requireAuth],
-  }, async (request, reply) => {
-    const body = request.body as {
-      displayName?: string;
-      currentPassword?: string;
-      newPassword?: string;
-    };
+  }, async (request) => {
+    const body = profileBody.parse(request.body);
+    const user = request.authUser!;
 
-    const user = await db.query.users.findFirst({
-      where: eq(users.id, request.userId!),
+    const setValues: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
+    if (body.displayName !== undefined) setValues.displayName = body.displayName;
+
+    if (body.newPassword === undefined) {
+      const [updated] = await db.update(users).set(setValues).where(eq(users.id, user.id)).returning();
+      return toPublicUser(updated);
+    }
+
+    if (!body.currentPassword) {
+      throw badRequest('Current password is required to set a new one');
+    }
+    if (!await verifyPassword(body.currentPassword, user.passwordHash)) {
+      throw badRequest('Current password is incorrect');
+    }
+    setValues.passwordHash = await hashPassword(body.newPassword);
+
+    // A password change ends every other session and revokes all API keys: the usual
+    // reason to change it is suspected compromise. Only this session continues.
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx.update(users)
+        .set({ ...setValues, sessionEpoch: sql`${users.sessionEpoch} + 1` })
+        .where(eq(users.id, user.id))
+        .returning();
+      await tx.delete(apiKeys).where(eq(apiKeys.userId, user.id));
+      return row;
     });
-    if (!user) {
-      return reply.status(401).send({ error: 'Unauthorized' });
+
+    if (request.authMethod === 'session') {
+      await establishSession(request, updated);
     }
-
-    const setValues: Record<string, unknown> = { updatedAt: new Date() };
-
-    if (body.displayName !== undefined) {
-      if (!body.displayName.trim()) {
-        return reply.status(400).send({ error: 'Display name cannot be empty' });
-      }
-      setValues.displayName = body.displayName.trim();
-    }
-
-    if (body.newPassword) {
-      if (!body.currentPassword) {
-        return reply.status(400).send({ error: 'Current password is required to set a new one' });
-      }
-      const valid = await bcrypt.compare(body.currentPassword, user.passwordHash);
-      if (!valid) {
-        return reply.status(400).send({ error: 'Current password is incorrect' });
-      }
-      if (body.newPassword.length < 8) {
-        return reply.status(400).send({ error: 'New password must be at least 8 characters' });
-      }
-      setValues.passwordHash = await bcrypt.hash(body.newPassword, 12);
-    }
-
-    const [updated] = await db.update(users)
-      .set(setValues)
-      .where(eq(users.id, request.userId!))
-      .returning();
-
-    return {
-      id: updated.id,
-      email: updated.email,
-      displayName: updated.displayName,
-      role: updated.role,
-    };
+    return toPublicUser(updated);
   });
 
-  // When projectId/role are set, the middleware enforces them on every
-  // request and the key is capped at that scope even if the owning user
-  // has broader permissions. An unscoped key acts with the user's full
-  // permissions.
+  // Generate API key. With projectId and role the key only works on that project and
+  // is capped at that role, even if its owner has more. Without them it has the full
+  // access of its owner. Managing keys requires a session, so a key can't mint another.
   app.post('/api/v1/auth/api-keys', {
     schema: { tags: ['Auth'] },
-    preHandler: [requireAuth],
-  }, async (request, reply) => {
-    const { name, projectId, role } = request.body as {
-      name: string;
-      projectId?: string | null;
-      role?: string | null;
-    };
-
-    if (!name || typeof name !== 'string') {
-      return reply.status(400).send({ error: 'Name is required' });
-    }
-
-    if ((projectId && !role) || (role && !projectId)) {
-      return reply.status(400).send({
-        error: 'projectId and role must be provided together, or both omitted',
-      });
-    }
-
-    if (role && !VALID_PROJECT_ROLES.includes(role as ProjectRole)) {
-      return reply.status(400).send({ error: 'Invalid role' });
-    }
+    preHandler: [requireSession],
+  }, async (request) => {
+    const { name, expiresAt, projectId, role } = createApiKeyBody.parse(request.body);
 
     if (projectId) {
-      const membership = await db.query.projectMembers.findFirst({
-        where: and(
-          eq(projectMembers.projectId, projectId),
-          eq(projectMembers.userId, request.userId!),
-        ),
-      });
-      if (!membership && request.userRole !== 'instance_admin') {
-        return reply.status(403).send({ error: 'No access to this project' });
+      const [project] = await db.select({ id: projects.id }).from(projects)
+        .where(and(eq(projects.id, projectId), isNull(projects.deletedAt)));
+      if (!project) {
+        throw notFound('Project not found');
+      }
+      if (request.userRole !== 'instance_admin') {
+        const [membership] = await db.select({ id: projectMembers.id }).from(projectMembers)
+          .where(and(eq(projectMembers.projectId, projectId), eq(projectMembers.userId, request.userId!)));
+        if (!membership) {
+          throw forbidden('No access to this project');
+        }
       }
     }
 
@@ -251,23 +214,27 @@ export async function authRoutes(app: FastifyInstance) {
       keyHash,
       keyPrefix,
       projectId: projectId ?? null,
-      role: (role as ProjectRole) ?? null,
+      role: role ?? null,
+      expiresAt,
     }).returning();
 
     return {
       id: key.id,
       name: key.name,
       key: rawKey, // Only returned once at creation
-      prefix: keyPrefix,
+      keyPrefix,
       projectId: key.projectId,
       role: key.role,
+      expiresAt: key.expiresAt,
       createdAt: key.createdAt,
+      lastUsedAt: key.lastUsedAt,
     };
   });
 
+  // List API keys
   app.get('/api/v1/auth/api-keys', {
     schema: { tags: ['Auth'] },
-    preHandler: [requireAuth],
+    preHandler: [requireSession],
   }, async (request) => {
     const keys = await db.select({
       id: apiKeys.id,
@@ -275,6 +242,7 @@ export async function authRoutes(app: FastifyInstance) {
       keyPrefix: apiKeys.keyPrefix,
       projectId: apiKeys.projectId,
       role: apiKeys.role,
+      expiresAt: apiKeys.expiresAt,
       createdAt: apiKeys.createdAt,
       lastUsedAt: apiKeys.lastUsedAt,
     }).from(apiKeys).where(eq(apiKeys.userId, request.userId!));
@@ -282,17 +250,18 @@ export async function authRoutes(app: FastifyInstance) {
     return keys;
   });
 
+  // Revoke API key
   app.delete('/api/v1/auth/api-keys/:id', {
     schema: { tags: ['Auth'] },
-    preHandler: [requireAuth],
-  }, async (request, reply) => {
-    const { id } = request.params as { id: string };
+    preHandler: [requireSession],
+  }, async (request) => {
+    const { id } = idParams.parse(request.params);
     const [key] = await db.delete(apiKeys)
       .where(and(eq(apiKeys.id, id), eq(apiKeys.userId, request.userId!)))
       .returning();
 
     if (!key) {
-      return reply.status(404).send({ error: 'API key not found' });
+      throw notFound('API key not found');
     }
 
     return { success: true };

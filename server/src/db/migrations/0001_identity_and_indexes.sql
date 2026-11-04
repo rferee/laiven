@@ -1,0 +1,42 @@
+ALTER TABLE "users" DROP CONSTRAINT "users_email_unique";--> statement-breakpoint
+-- Emails become case-insensitive. Active accounts that differ only by case or
+-- surrounding whitespace cannot share the new unique index, and merging accounts
+-- is not safe to do automatically. The instance admin (then the oldest account)
+-- keeps the address; the others stay intact under "duplicate-<id>-<address>",
+-- which an administrator can see in the user list and correct.
+WITH ranked AS (
+  SELECT id, row_number() OVER (
+    PARTITION BY lower(btrim(email))
+    ORDER BY (role = 'instance_admin') DESC, created_at ASC, id ASC
+  ) AS position
+  FROM users
+  WHERE deleted_at IS NULL
+)
+UPDATE users
+SET email = left('duplicate-' || left(users.id::text, 8) || '-' || lower(btrim(users.email)), 255),
+    updated_at = now()
+FROM ranked
+WHERE ranked.id = users.id AND ranked.position > 1;--> statement-breakpoint
+UPDATE users SET email = lower(btrim(email)) WHERE email <> lower(btrim(email));--> statement-breakpoint
+DROP INDEX "pm_project_user_idx";--> statement-breakpoint
+ALTER TABLE "users" ADD COLUMN "session_epoch" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+CREATE INDEX "attributes_project_deleted_idx" ON "attributes" USING btree ("project_id","deleted_at");--> statement-breakpoint
+CREATE INDEX "builders_project_deleted_idx" ON "builders" USING btree ("project_id","deleted_at");--> statement-breakpoint
+CREATE INDEX "dtd_depends_on_id_idx" ON "derivative_type_dependencies" USING btree ("depends_on_id");--> statement-breakpoint
+CREATE INDEX "dtrl_rule_id_idx" ON "derivative_type_rule_links" USING btree ("rule_id");--> statement-breakpoint
+CREATE INDEX "derivative_types_project_deleted_idx" ON "derivative_types" USING btree ("project_id","deleted_at");--> statement-breakpoint
+CREATE INDEX "derivative_types_builder_id_idx" ON "derivative_types" USING btree ("builder_id");--> statement-breakpoint
+CREATE INDEX "pm_user_id_idx" ON "project_members" USING btree ("user_id");--> statement-breakpoint
+CREATE INDEX "rules_project_deleted_idx" ON "rules" USING btree ("project_id","deleted_at");--> statement-breakpoint
+CREATE UNIQUE INDEX "users_active_email_unique" ON "users" USING btree (lower("email")) WHERE "users"."deleted_at" IS NULL;--> statement-breakpoint
+CREATE INDEX "variable_items_variable_id_idx" ON "variable_items" USING btree ("variable_id");--> statement-breakpoint
+CREATE INDEX "variables_project_deleted_idx" ON "variables" USING btree ("project_id","deleted_at");--> statement-breakpoint
+CREATE INDEX "wav_attribute_id_idx" ON "word_attribute_values" USING btree ("attribute_id");--> statement-breakpoint
+CREATE INDEX "wd_derivative_type_id_idx" ON "word_derivatives" USING btree ("derivative_type_id");--> statement-breakpoint
+CREATE INDEX "wr_related_word_id_idx" ON "word_relations" USING btree ("related_word_id");--> statement-breakpoint
+CREATE INDEX "wr_attribute_id_idx" ON "word_relations" USING btree ("attribute_id");--> statement-breakpoint
+CREATE INDEX "wrl_rule_id_idx" ON "word_rule_links" USING btree ("rule_id");--> statement-breakpoint
+CREATE INDEX "words_project_deleted_idx" ON "words" USING btree ("project_id","deleted_at");--> statement-breakpoint
+-- rc2 dropped this index from the schema without a migration, so a database created with
+-- `drizzle-kit push` from rc2 lacks it. Migrated databases already have it.
+CREATE INDEX IF NOT EXISTS "ak_prefix_idx" ON "api_keys" USING btree ("key_prefix");

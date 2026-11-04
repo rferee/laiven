@@ -551,22 +551,22 @@ describe('Auth — API key after user removed from project', () => {
   });
 });
 
-describe('Auth — session persistence after password change', () => {
-  it('session survives password change (session not invalidated)', async () => {
+describe('Auth — credentials after password change', () => {
+  it('ends other sessions, revokes API keys and keeps only the current session', async () => {
     const { cookies: sessionCookies } = await createUserAndLogin(app, adminCookies, {
       email: 'authtest-pwchange@test.local',
       displayName: 'Password Changer',
       password: 'password123!',
     });
+    const otherSession = await login(app, 'authtest-pwchange@test.local', 'password123!');
 
-    // Verify session works before password change
-    const beforeRes = await inject(app, sessionCookies, {
-      method: 'GET',
-      url: '/api/v1/auth/me',
+    const keyRes = await inject(app, sessionCookies, {
+      method: 'POST',
+      url: '/api/v1/auth/api-keys',
+      payload: { name: 'pre-change-key' },
     });
-    expect(beforeRes.statusCode).toBe(200);
+    const { key } = keyRes.json();
 
-    // Change password
     const changeRes = await inject(app, sessionCookies, {
       method: 'PATCH',
       url: '/api/v1/auth/profile',
@@ -577,14 +577,31 @@ describe('Auth — session persistence after password change', () => {
     });
     expect(changeRes.statusCode).toBe(200);
 
-    // Test whether the same session still works
-    const afterRes = await inject(app, sessionCookies, {
+    // The session that made the change continues under a new ID
+    const rotatedCookies = extractCookies(changeRes);
+    expect(rotatedCookies).not.toBe(sessionCookies);
+    const rotatedRes = await inject(app, rotatedCookies, { method: 'GET', url: '/api/v1/auth/me' });
+    expect(rotatedRes.statusCode).toBe(200);
+
+    // Everything issued before the change is dead
+    for (const cookies of [sessionCookies, otherSession]) {
+      const res = await inject(app, cookies, { method: 'GET', url: '/api/v1/auth/me' });
+      expect(res.statusCode).toBe(401);
+    }
+    const keyUseRes = await injectNoAuth(app, {
       method: 'GET',
       url: '/api/v1/auth/me',
+      headers: { 'x-api-key': key },
     });
-    expect(afterRes.statusCode).toBe(200);
+    expect(keyUseRes.statusCode).toBe(401);
 
-    // The new password should work for login regardless
+    // Only the new password works
+    const oldLoginRes = await injectNoAuth(app, {
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'authtest-pwchange@test.local', password: 'password123!' },
+    });
+    expect(oldLoginRes.statusCode).toBe(401);
     const loginRes = await injectNoAuth(app, {
       method: 'POST',
       url: '/api/v1/auth/login',

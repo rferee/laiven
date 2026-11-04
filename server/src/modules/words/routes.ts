@@ -6,6 +6,7 @@ import {
   attributes, derivativeTypes,
 } from '../../db/schema/index.js';
 import { requireProjectAccess } from '../../middleware/auth.js';
+import { interactiveRateLimit } from '../../utils/rate-limit.js';
 import { createVersion, getVersionHistory, getVersionById } from '../versioning/service.js';
 import { runWordValidation, generateDerivatives, getWordAttributeValues, buildWordSnapshot } from './service.js';
 import type { Attribute } from './service.js';
@@ -62,6 +63,7 @@ export async function wordRoutes(app: FastifyInstance) {
   // client can preview errors without having to actually submit.
   app.post(`${projectPrefix}/words/validate`, {
     schema: { tags: ['Words'] },
+    config: { rateLimit: interactiveRateLimit },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
     const { projectId } = request.params as { projectId: string };

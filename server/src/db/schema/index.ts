@@ -10,7 +10,9 @@ import {
   jsonb,
   index,
   unique,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const userRoleEnum = pgEnum('user_role', ['instance_admin', 'user']);
 
@@ -67,14 +69,21 @@ export interface GraphEdge {
 
 export const users = pgTable('users', {
   id: uuid('id').primaryKey().defaultRandom(),
-  email: varchar('email', { length: 255 }).notNull().unique(),
+  // Stored normalized (trimmed, lowercase). Unique among active users only, so a
+  // deactivated user's address can be used again.
+  email: varchar('email', { length: 255 }).notNull(),
   displayName: varchar('display_name', { length: 255 }).notNull(),
   passwordHash: varchar('password_hash', { length: 255 }).notNull(),
   role: userRoleEnum('role').notNull().default('user'),
+  // Bumped on password change. Sessions store the value they were issued with
+  // and stop working once it no longer matches.
+  sessionEpoch: integer('session_epoch').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+}, (table) => [
+  uniqueIndex('users_active_email_unique').on(sql`lower(${table.email})`).where(sql`${table.deletedAt} IS NULL`),
+]);
 
 export const projects = pgTable('projects', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -93,7 +102,7 @@ export const projectMembers = pgTable('project_members', {
   role: projectRoleEnum('role').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
-  index('pm_project_user_idx').on(table.projectId, table.userId),
+  index('pm_user_id_idx').on(table.userId),
   unique('pm_unique').on(table.projectId, table.userId),
 ]);
 
@@ -105,9 +114,13 @@ export const apiKeys = pgTable('api_keys', {
   keyPrefix: varchar('key_prefix', { length: 10 }).notNull(),
   projectId: uuid('project_id').references(() => projects.id, { onDelete: 'cascade' }),
   role: projectRoleEnum('role'),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
-});
+}, (table) => [
+  // Finds keys still hashed with bcrypt, the only keys looked up by prefix.
+  index('ak_prefix_idx').on(table.keyPrefix),
+]);
 
 export const attributes = pgTable('attributes', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -123,7 +136,9 @@ export const attributes = pgTable('attributes', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+}, (table) => [
+  index('attributes_project_deleted_idx').on(table.projectId, table.deletedAt),
+]);
 
 export const variables = pgTable('variables', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -134,14 +149,18 @@ export const variables = pgTable('variables', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+}, (table) => [
+  index('variables_project_deleted_idx').on(table.projectId, table.deletedAt),
+]);
 
 export const variableItems = pgTable('variable_items', {
   id: uuid('id').primaryKey().defaultRandom(),
   variableId: uuid('variable_id').notNull().references(() => variables.id, { onDelete: 'cascade' }),
   value: varchar('value', { length: 1000 }).notNull(),
   displayOrder: integer('display_order').notNull().default(0),
-});
+}, (table) => [
+  index('variable_items_variable_id_idx').on(table.variableId),
+]);
 
 export const rules = pgTable('rules', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -153,7 +172,9 @@ export const rules = pgTable('rules', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+}, (table) => [
+  index('rules_project_deleted_idx').on(table.projectId, table.deletedAt),
+]);
 
 // Which rules run during word validation, in what order, required vs warning.
 export const wordRuleLinks = pgTable('word_rule_links', {
@@ -165,6 +186,7 @@ export const wordRuleLinks = pgTable('word_rule_links', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   index('wrl_project_id_idx').on(table.projectId),
+  index('wrl_rule_id_idx').on(table.ruleId),
   unique('wrl_unique').on(table.projectId, table.ruleId),
 ]);
 
@@ -176,7 +198,9 @@ export const builders = pgTable('builders', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+}, (table) => [
+  index('builders_project_deleted_idx').on(table.projectId, table.deletedAt),
+]);
 
 export const derivativeTypes = pgTable('derivative_types', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -189,7 +213,10 @@ export const derivativeTypes = pgTable('derivative_types', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+}, (table) => [
+  index('derivative_types_project_deleted_idx').on(table.projectId, table.deletedAt),
+  index('derivative_types_builder_id_idx').on(table.builderId),
+]);
 
 export const derivativeTypeDependencies = pgTable('derivative_type_dependencies', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -197,6 +224,7 @@ export const derivativeTypeDependencies = pgTable('derivative_type_dependencies'
   dependsOnId: uuid('depends_on_id').notNull().references(() => derivativeTypes.id, { onDelete: 'cascade' }),
 }, (table) => [
   index('dtd_dt_id_idx').on(table.derivativeTypeId),
+  index('dtd_depends_on_id_idx').on(table.dependsOnId),
   unique('dtd_unique').on(table.derivativeTypeId, table.dependsOnId),
 ]);
 
@@ -211,6 +239,7 @@ export const derivativeTypeRuleLinks = pgTable('derivative_type_rule_links', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   index('dtrl_dt_id_idx').on(table.derivativeTypeId),
+  index('dtrl_rule_id_idx').on(table.ruleId),
   unique('dtrl_unique').on(table.derivativeTypeId, table.ruleId),
 ]);
 
@@ -221,7 +250,9 @@ export const words = pgTable('words', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+}, (table) => [
+  index('words_project_deleted_idx').on(table.projectId, table.deletedAt),
+]);
 
 export const wordAttributeValues = pgTable('word_attribute_values', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -233,6 +264,7 @@ export const wordAttributeValues = pgTable('word_attribute_values', {
   oneOfValue: varchar('one_of_value', { length: 500 }),
 }, (table) => [
   index('wav_word_id_idx').on(table.wordId),
+  index('wav_attribute_id_idx').on(table.attributeId),
   unique('wav_word_attr_unique').on(table.wordId, table.attributeId),
 ]);
 
@@ -243,6 +275,8 @@ export const wordRelations = pgTable('word_relations', {
   relatedWordId: uuid('related_word_id').notNull().references(() => words.id, { onDelete: 'cascade' }),
 }, (table) => [
   index('wr_word_id_idx').on(table.wordId),
+  index('wr_related_word_id_idx').on(table.relatedWordId),
+  index('wr_attribute_id_idx').on(table.attributeId),
 ]);
 
 export const wordDerivatives = pgTable('word_derivatives', {
@@ -254,6 +288,7 @@ export const wordDerivatives = pgTable('word_derivatives', {
   userModified: boolean('user_modified').notNull().default(false),
 }, (table) => [
   index('wd_word_id_idx').on(table.wordId),
+  index('wd_derivative_type_id_idx').on(table.derivativeTypeId),
   unique('wd_word_dt_unique').on(table.wordId, table.derivativeTypeId),
 ]);
 

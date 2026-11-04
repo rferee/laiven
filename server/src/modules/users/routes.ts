@@ -1,34 +1,62 @@
 import type { FastifyInstance } from 'fastify';
-import { eq, and, isNull, gt, ilike, or, asc, type SQL } from 'drizzle-orm';
+import { eq, and, gt, ilike, isNull, or, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { db } from '../../db/connection.js';
-import { users } from '../../db/schema/index.js';
-import bcrypt from 'bcryptjs';
-import { requireInstanceAdmin } from '../../middleware/auth.js';
+import { users, apiKeys } from '../../db/schema/index.js';
+import { establishSession, requireInstanceAdmin } from '../../middleware/auth.js';
+import { badRequest, conflict, isUniqueViolation, notFound } from '../../utils/errors.js';
+import { hashPassword, passwordSchema } from '../../utils/password.js';
+import { emailSchema, toPublicUser } from '../../utils/users.js';
+import { escapeLike, idParams, paginationQuery, requiredString } from '../../utils/validation.js';
 
-const validUserRoles = ['instance_admin', 'user'] as const;
-type UserRole = typeof validUserRoles[number];
-const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+const userRole = z.enum(['instance_admin', 'user'], { message: 'Invalid role. Must be: instance_admin or user' });
+
+const listUsersQuery = paginationQuery().extend({
+  search: z.string().trim().max(255).optional(),
+});
+
+const createUserBody = z.object({
+  email: emailSchema,
+  displayName: requiredString('Display name'),
+  password: passwordSchema(),
+  role: userRole.optional(),
+});
+
+const updateUserBody = z.object({
+  email: emailSchema.optional(),
+  displayName: requiredString('Display name').optional(),
+  password: passwordSchema().optional(),
+  role: userRole.optional(),
+});
+
+const EMAIL_IN_USE = 'Email already in use';
+
+/**
+ * Call before removing a user's admin role or deactivating them. Locking every
+ * active admin row serializes concurrent changes, so two admins demoting each other
+ * can't both succeed.
+ */
+async function assertNotLastAdmin(tx: Transaction, userId: string): Promise<void> {
+  const admins = await tx.select({ id: users.id })
+    .from(users)
+    .where(and(eq(users.role, 'instance_admin'), isNull(users.deletedAt)))
+    .for('update');
+
+  if (admins.length === 1 && admins[0].id === userId) {
+    throw conflict('Cannot remove the last instance admin');
+  }
+}
 
 export async function userRoutes(app: FastifyInstance) {
-  // List users with cursor-based pagination and optional case-insensitive
-  // search over email and display name. The cursor is the last returned id;
-  // rows are ordered by id ascending.
+  // List users
   app.get('/api/v1/users', {
     schema: { tags: ['Users'] },
     preHandler: [requireInstanceAdmin],
   }, async (request) => {
-    const { search, cursor, limit: limitStr } = request.query as {
-      search?: string; cursor?: string; limit?: string;
-    };
-    const limit = Math.min(parseInt(limitStr || '50'), 100);
-
-    const conditions: SQL[] = [isNull(users.deletedAt)];
-    if (cursor) conditions.push(gt(users.id, cursor));
-    if (search && search.length > 0) {
-      const needle = `%${search}%`;
-      const match = or(ilike(users.email, needle), ilike(users.displayName, needle));
-      if (match) conditions.push(match);
-    }
+    const { limit, cursor, search } = listUsersQuery.parse(request.query);
+    const pattern = search ? `%${escapeLike(search)}%` : undefined;
 
     const results = await db.select({
       id: users.id,
@@ -38,8 +66,12 @@ export async function userRoutes(app: FastifyInstance) {
       createdAt: users.createdAt,
     })
       .from(users)
-      .where(and(...conditions))
-      .orderBy(asc(users.id))
+      .where(and(
+        isNull(users.deletedAt),
+        cursor ? gt(users.id, cursor) : undefined,
+        pattern ? or(ilike(users.email, pattern), ilike(users.displayName, pattern)) : undefined,
+      ))
+      .orderBy(users.id)
       .limit(limit + 1);
 
     const hasMore = results.length > limit;
@@ -55,143 +87,117 @@ export async function userRoutes(app: FastifyInstance) {
   app.post('/api/v1/users', {
     schema: { tags: ['Users'] },
     preHandler: [requireInstanceAdmin],
-  }, async (request, reply) => {
-    const { email, displayName, password, role } = request.body as {
-      email: string; displayName: string; password: string; role?: string;
-    };
+  }, async (request) => {
+    const { email, displayName, password, role } = createUserBody.parse(request.body);
 
-    if (!email || !displayName || !password) {
-      return reply.status(400).send({ error: 'Email, display name, and password are required' });
+    const passwordHash = await hashPassword(password);
+    try {
+      const [user] = await db.insert(users).values({
+        email,
+        displayName,
+        passwordHash,
+        role: role ?? 'user',
+      }).returning();
+      return toPublicUser(user);
+    } catch (err) {
+      if (isUniqueViolation(err)) throw conflict(EMAIL_IN_USE);
+      throw err;
     }
-
-    if (!emailRegex.test(email)) {
-      return reply.status(400).send({ error: 'Invalid email format' });
-    }
-
-    if (password.length < 8) {
-      return reply.status(400).send({ error: 'Password must be at least 8 characters' });
-    }
-
-    if (role && !validUserRoles.includes(role as UserRole)) {
-      return reply.status(400).send({ error: 'Invalid role. Must be: instance_admin or user' });
-    }
-
-    const existing = await db.query.users.findFirst({
-      where: eq(users.email, email),
-    });
-
-    if (existing) {
-      return reply.status(409).send({ error: 'Email already in use' });
-    }
-
-    const passwordHash = await bcrypt.hash(password, 12);
-    const [user] = await db.insert(users).values({
-      email,
-      displayName,
-      passwordHash,
-      role: (role as UserRole) || 'user',
-    }).returning();
-
-    return {
-      id: user.id,
-      email: user.email,
-      displayName: user.displayName,
-      role: user.role,
-      createdAt: user.createdAt,
-    };
   });
 
   // Get user
   app.get('/api/v1/users/:id', {
     schema: { tags: ['Users'] },
     preHandler: [requireInstanceAdmin],
-  }, async (request, reply) => {
-    const { id } = request.params as { id: string };
+  }, async (request) => {
+    const { id } = idParams.parse(request.params);
 
     const user = await db.query.users.findFirst({
       where: and(eq(users.id, id), isNull(users.deletedAt)),
     });
 
     if (!user) {
-      return reply.status(404).send({ error: 'User not found' });
+      throw notFound('User not found');
     }
 
-    return {
-      id: user.id,
-      email: user.email,
-      displayName: user.displayName,
-      role: user.role,
-      createdAt: user.createdAt,
-    };
+    return toPublicUser(user);
   });
 
   // Update user
   app.patch('/api/v1/users/:id', {
     schema: { tags: ['Users'] },
     preHandler: [requireInstanceAdmin],
-  }, async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const updates = request.body as {
-      email?: string; displayName?: string; password?: string; role?: string;
-    };
+  }, async (request) => {
+    const { id } = idParams.parse(request.params);
+    const body = updateUserBody.parse(request.body);
 
-    const user = await db.query.users.findFirst({
-      where: and(eq(users.id, id), isNull(users.deletedAt)),
-    });
+    const setValues: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
+    if (body.email !== undefined) setValues.email = body.email;
+    if (body.displayName !== undefined) setValues.displayName = body.displayName;
+    if (body.role !== undefined) setValues.role = body.role;
+    if (body.password !== undefined) setValues.passwordHash = await hashPassword(body.password);
 
-    if (!user) {
-      return reply.status(404).send({ error: 'User not found' });
+    let updated: typeof users.$inferSelect | undefined;
+    try {
+      updated = await db.transaction(async (tx) => {
+        if (body.role === 'user') {
+          await assertNotLastAdmin(tx, id);
+        }
+
+        // A reset ends the account's sessions and revokes its API keys, as on a
+        // self-service password change.
+        const [row] = await tx.update(users)
+          .set(body.password !== undefined
+            ? { ...setValues, sessionEpoch: sql`${users.sessionEpoch} + 1` }
+            : setValues)
+          .where(and(eq(users.id, id), isNull(users.deletedAt)))
+          .returning();
+
+        if (row && body.password !== undefined) {
+          await tx.delete(apiKeys).where(eq(apiKeys.userId, id));
+        }
+        return row;
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) throw conflict(EMAIL_IN_USE);
+      throw err;
     }
 
-    if (updates.email && !emailRegex.test(updates.email)) {
-      return reply.status(400).send({ error: 'Invalid email format' });
+    if (!updated) {
+      throw notFound('User not found');
     }
 
-    if (updates.role && !validUserRoles.includes(updates.role as UserRole)) {
-      return reply.status(400).send({ error: 'Invalid role. Must be: instance_admin or user' });
+    // An admin resetting their own password stays signed in.
+    if (body.password !== undefined && id === request.userId && request.authMethod === 'session') {
+      await establishSession(request, updated);
     }
 
-    const setValues: Record<string, unknown> = { updatedAt: new Date() };
-    if (updates.email) setValues.email = updates.email;
-    if (updates.displayName) setValues.displayName = updates.displayName;
-    if (updates.role) setValues.role = updates.role as UserRole;
-    if (updates.password) {
-      if (updates.password.length < 8) {
-        return reply.status(400).send({ error: 'Password must be at least 8 characters' });
-      }
-      setValues.passwordHash = await bcrypt.hash(updates.password, 12);
-    }
-
-    const [updated] = await db.update(users).set(setValues).where(eq(users.id, id)).returning();
-
-    return {
-      id: updated.id,
-      email: updated.email,
-      displayName: updated.displayName,
-      role: updated.role,
-      createdAt: updated.createdAt,
-    };
+    return toPublicUser(updated);
   });
 
   // Deactivate user (soft delete)
   app.delete('/api/v1/users/:id', {
     schema: { tags: ['Users'] },
     preHandler: [requireInstanceAdmin],
-  }, async (request, reply) => {
-    const { id } = request.params as { id: string };
+  }, async (request) => {
+    const { id } = idParams.parse(request.params);
 
     // Don't allow deleting yourself
     if (id === request.userId) {
-      return reply.status(400).send({ error: 'Cannot deactivate your own account' });
+      throw badRequest('Cannot deactivate your own account');
     }
 
-    const [user] = await db.update(users)
-      .set({ deletedAt: new Date() })
-      .where(and(eq(users.id, id), isNull(users.deletedAt)))
-      .returning();
+    const user = await db.transaction(async (tx) => {
+      await assertNotLastAdmin(tx, id);
+      const [row] = await tx.update(users)
+        .set({ deletedAt: new Date() })
+        .where(and(eq(users.id, id), isNull(users.deletedAt)))
+        .returning();
+      return row;
+    });
 
     if (!user) {
-      return reply.status(404).send({ error: 'User not found' });
+      throw notFound('User not found');
     }
 
     return { success: true };
