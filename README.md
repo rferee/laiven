@@ -200,7 +200,7 @@ Every UI capability is available through the API at `/api/v1/...`. Interactive O
 
 ```bash
 cp .env.example .env
-sudo docker compose up -d
+sudo docker compose up -d   # data survives `stop`; `down` detaches it, see docker-compose.yml
 
 cd server
 npm install
@@ -223,7 +223,7 @@ Default credentials created by the seed:
 
 ### Deployment
 
-- CI publishes `server` and `client` images under `$CI_REGISTRY_IMAGE`, tagged with the short commit SHA and the version, plus `latest` on `master`. Deploying them is a separate, manual step. Pin `LAIVEN_TAG` to a short SHA: it is the only one of those tags that never moves.
+- CI publishes `server` and `client` images under `$CI_REGISTRY_IMAGE`, tagged with the short commit SHA and the version, plus `latest` on `master`. Any commit on `master` that changes `server/`, `client/` or the CI file publishes both images under its SHA; other commits, such as documentation, publish nothing. Deploying them is a separate, manual step. Pin `LAIVEN_TAG` to a short SHA: it is the only one of those tags that never moves.
 - **HTTPS is required.** The server image defaults to `NODE_ENV=production`, where the session cookie is `Secure`. Over plain HTTP a login returns 200 but no cookie is stored, so the next request gets 401. Put a TLS-terminating proxy in front that sends `X-Forwarded-Proto: https`, or set `COOKIE_SECURE=false` only on a network you trust. `docker-compose.deploy.yml` publishes the client on `127.0.0.1` for a proxy on the same host; `WEB_BIND` changes that.
 - Set `TRUST_PROXY` to match the proxies in front of the server: `2` for an outer proxy plus the client image, `1` for the client image alone. `.env.example` explains the other values.
 - The server listens on `0.0.0.0:3001` and applies pending migrations at startup, with no backup step, so back up before changing the tag; the header of `docker-compose.deploy.yml` has the command. `/api/health` reports whether PostgreSQL and Redis are reachable; `/api/health/live` only that the process is up.

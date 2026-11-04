@@ -1,4 +1,9 @@
 # PostgreSQL and Redis for local development. Copy .env.example to .env first.
+#
+# Data lives in each image's anonymous volume, the same place as in every earlier
+# version, so an existing stack keeps its data on `up`. `docker compose stop` and `up`
+# keep it too. `docker compose down` detaches it: the next `up` starts empty, and the old
+# data stays in a dangling volume until pruned (`docker volume ls -f dangling=true`).
 services:
   postgres:
     image: postgres:16-alpine
@@ -8,8 +13,6 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?set in .env, see .env.example}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env, see .env.example}
       POSTGRES_DB: ${POSTGRES_DB:?set in .env, see .env.example}
-    volumes:
-      - laiven-dev-postgres:/var/lib/postgresql/data
     networks:
       - laiven-internal
     healthcheck:
@@ -36,8 +39,6 @@ services:
         printf 'requirepass "%s"\n' "$$REDISCLI_AUTH" > /tmp/redis.conf;
         chown redis /tmp/redis.conf;
         exec docker-entrypoint.sh redis-server /tmp/redis.conf --appendonly yes
-    volumes:
-      - laiven-dev-redis:/data
     networks:
       - laiven-internal
     healthcheck:
@@ -52,7 +53,3 @@ services:
 networks:
   laiven-internal:
     driver: bridge
-
-volumes:
-  laiven-dev-postgres:
-  laiven-dev-redis:

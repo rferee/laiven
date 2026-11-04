@@ -120,7 +120,9 @@ audit:dependencies:
     # Retrying an old pipeline must not move latest back. Compare the image's source
     # with the branch head rather than the commits: a later docs-only commit builds
     # nothing, so this image is still the right latest. The version tag moves the same
-    # way, except that a version the branch head has already left is still published.
+    # way, except that a version the branch head has already left is still published,
+    # unless the tag already holds this commit's descendant: a retry can't move it back
+    # either. A tag whose source can't be determined is left alone.
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - git fetch --quiet --depth=1 "$CI_REPOSITORY_URL" "refs/heads/$CI_COMMIT_BRANCH"
     - |
@@ -130,31 +132,49 @@ audit:dependencies:
       else
         echo "$CONTEXT/ has moved on from $CI_COMMIT_SHORT_SHA, leaving latest alone."
         if [ "$(git show FETCH_HEAD:server/package.json | jq -r .version)" != "$VERSION" ]; then
-          docker push "${IMAGE}:${VERSION}"
+          if published="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Image}}' 2>/tmp/inspect.err)"; then
+            revision="$(printf '%s' "$published" | jq -r '[.. | .Labels? // empty | .["org.opencontainers.image.revision"] // empty][0] // empty')"
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+              git fetch --quiet --unshallow "$CI_REPOSITORY_URL" "refs/heads/$CI_COMMIT_BRANCH"
+            fi
+            if [ -n "$revision" ] && git merge-base --is-ancestor "$revision" "$CI_COMMIT_SHA"; then
+              docker push "${IMAGE}:${VERSION}"
+            else
+              echo "${IMAGE}:${VERSION} holds ${revision:-an unknown revision}, not an ancestor of $CI_COMMIT_SHORT_SHA: leaving it alone."
+            fi
+          elif grep -q 'not found' /tmp/inspect.err; then
+            docker push "${IMAGE}:${VERSION}"
+          else
+            cat /tmp/inspect.err
+            exit 1
+          fi
         fi
       fi
 
-build:server:
-  extends: .publish
-  variables:
-    CONTEXT: server
-    IMAGE: ${IMAGE_SERVER}
+# Both images are published together, so that every published commit SHA names a pair
+# a deployment can pull with one LAIVEN_TAG. One job per image at a time, so that the
+# check on the version tag above still holds when it pushes.
+.publish_rules:
   rules:
     - if: $CI_COMMIT_BRANCH == "master"
       changes:
         - server/**/*
+        - client/**/*
         - .gitlab-ci.yml
 
+build:server:
+  extends: [.publish, .publish_rules]
+  resource_group: publish-server
+  variables:
+    CONTEXT: server
+    IMAGE: ${IMAGE_SERVER}
+
 build:client:
-  extends: .publish
+  extends: [.publish, .publish_rules]
+  resource_group: publish-client
   variables:
     CONTEXT: client
     IMAGE: ${IMAGE_CLIENT}
-  rules:
-    - if: $CI_COMMIT_BRANCH == "master"
-      changes:
-        - client/**/*
-        - .gitlab-ci.yml
 
 # Merge requests and other branches build the images without pushing anything.
 check:image:server:
