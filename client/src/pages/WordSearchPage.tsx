@@ -22,7 +22,6 @@ import {
   Tooltip,
   ActionIcon,
 } from '@mantine/core';
-import { useDebouncedValue } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
 import { modals } from '@mantine/modals';
 import {
@@ -71,12 +70,33 @@ interface SortState {
 const PAGE_SIZE_OPTIONS = ['25', '50', '100'];
 const DEFAULT_PAGE_SIZE = 100;
 const DELETE_CONCURRENCY = 5;
-// Proxies refuse very long request lines, and a reload would hit that limit.
+// Proxies refuse very long request lines, and a reload would hit that limit. Filters
+// beyond it stay in this tab's storage, and the URL only refers to them.
 const MAX_FILTER_PARAM_LENGTH = 4000;
+const STORED_FILTERS_PREFIX = 'stored:';
 
-function readSearchParams(params: URLSearchParams) {
+function filtersReference(filters: string): string {
+  let hash = 0;
+  for (let i = 0; i < filters.length; i += 1) hash = (Math.imul(hash, 31) + filters.charCodeAt(i)) | 0;
+  return `${STORED_FILTERS_PREFIX}${filters.length}-${(hash >>> 0).toString(36)}`;
+}
+
+function readStoredFilters(key: string, reference: string): string | null {
+  try {
+    const stored = JSON.parse(readStored(session, key) ?? 'null') as { reference?: string; filters?: string } | null;
+    return stored?.reference === reference ? stored.filters ?? null : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The search this URL holds. `filtersLost` is a reference to filters this tab doesn't have. */
+function readSearchParams(params: URLSearchParams, storedFiltersKey: string) {
   const sortField = params.get('sort');
-  const tree = parseSearchTree(params.get('filters'));
+  const filtersParam = params.get('filters');
+  const reference = filtersParam?.startsWith(STORED_FILTERS_PREFIX) ? filtersParam : null;
+  const filters = reference ? readStoredFilters(storedFiltersKey, reference) : filtersParam;
+  const tree = parseSearchTree(filters);
   const page = Number(params.get('page'));
   const pageSize = params.get('size');
   return {
@@ -85,6 +105,7 @@ function readSearchParams(params: URLSearchParams) {
       ? { field: sortField, order: params.get('order') === 'desc' ? ('desc' as const) : ('asc' as const) }
       : null,
     tree,
+    filtersLost: reference !== null && tree === null,
     advancedOpen: tree !== null,
     page: Number.isSafeInteger(page) && page > 0 ? page : 1,
     pageSize: pageSize && PAGE_SIZE_OPTIONS.includes(pageSize) ? Number(pageSize) : DEFAULT_PAGE_SIZE,
@@ -98,6 +119,7 @@ function writeSearchParams(
   advancedOpen: boolean,
   page: number,
   pageSize: number,
+  storedFiltersKey: string,
 ): URLSearchParams {
   const params = new URLSearchParams();
   if (text.trim()) params.set('q', text.trim());
@@ -106,7 +128,13 @@ function writeSearchParams(
     params.set('order', sort.order);
   }
   const filters = advancedOpen ? serializeSearchTree(tree) : null;
-  if (filters && filters.length <= MAX_FILTER_PARAM_LENGTH) params.set('filters', filters);
+  if (filters && filters.length <= MAX_FILTER_PARAM_LENGTH) {
+    params.set('filters', filters);
+  } else if (filters) {
+    const reference = filtersReference(filters);
+    writeStored(session, storedFiltersKey, JSON.stringify({ reference, filters }));
+    params.set('filters', reference);
+  }
   if (page > 1) params.set('page', String(page));
   if (pageSize !== DEFAULT_PAGE_SIZE) params.set('size', String(pageSize));
   return params;
@@ -149,35 +177,61 @@ function readHiddenColumns(key: string): Set<string> {
   }
 }
 
+function notifyFiltersLost() {
+  notifications.show({
+    id: 'word-list-filters-lost',
+    title: 'Filters not available',
+    message: 'These filters were too long for a link, and only the tab they were made in has them. Showing the list without them.',
+    color: 'sunset',
+  });
+}
+
+/** Which search a page number belongs to. */
+function searchFilterKey(
+  text: string,
+  sort: SortState | null,
+  advancedOpen: boolean,
+  tree: SearchGroupNode,
+  pageSize: number,
+): string {
+  return JSON.stringify([text.trim(), sort, advancedOpen ? tree : null, pageSize]);
+}
+
+/** A debounced value that can also be set at once, for a value that isn't being typed. */
+function useSettableDebounce<T>(value: T, wait: number) {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(() => value), wait);
+    return () => window.clearTimeout(timer);
+  }, [value, wait]);
+  return [debounced, setDebounced] as const;
+}
+
 export default function WordSearchPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [initialSearch] = useState(() => readSearchParams(searchParams));
+  const storedFiltersKey = `laiven:word-list-filters:${projectId}`;
+  const [initialSearch] = useState(() => readSearchParams(searchParams, storedFiltersKey));
   const hiddenColumnsKey = `laiven:word-columns:${projectId}`;
   const scrollKey = `laiven:word-list-scroll:${projectId}`;
 
   const [searchText, setSearchText] = useState(initialSearch.text);
-  const [debouncedSearch] = useDebouncedValue(searchText, 300);
+  const [debouncedSearch, setDebouncedSearch] = useSettableDebounce(searchText, 300);
   const [advancedOpen, setAdvancedOpen] = useState(initialSearch.advancedOpen);
   const [advancedQuery, setAdvancedQuery] = useState<SearchGroupNode>(
     () => initialSearch.tree ?? createEmptyGroup(),
   );
-  const [debouncedAdvancedQuery] = useDebouncedValue(advancedQuery, 300);
+  const [debouncedAdvancedQuery, setDebouncedAdvancedQuery] = useSettableDebounce(advancedQuery, 300);
 
   const [sort, setSort] = useState<SortState | null>(initialSearch.sort);
 
   const [pageSize, setPageSize] = useState(initialSearch.pageSize);
   // A page number belongs to the search it was picked in: any other search starts at
   // page 1, without first asking the server for this page of it.
-  const filterKey = JSON.stringify([
-    debouncedSearch.trim(),
-    sort,
-    advancedOpen ? debouncedAdvancedQuery : null,
-    pageSize,
-  ]);
+  const filterKey = searchFilterKey(debouncedSearch, sort, advancedOpen, debouncedAdvancedQuery, pageSize);
   const [pageState, setPageState] = useState({ filterKey, page: initialSearch.page });
   const page = pageState.filterKey === filterKey ? pageState.page : 1;
   const setPage = (next: number) => setPageState({ filterKey, page: next });
@@ -195,7 +249,7 @@ export default function WordSearchPage() {
   // Keep the search in the URL, so it survives opening a word, a reload and a shared link.
   const writtenSearchRef = useRef(searchParams.toString());
   useEffect(() => {
-    const next = writeSearchParams(debouncedSearch, sort, debouncedAdvancedQuery, advancedOpen, page, pageSize);
+    const next = writeSearchParams(debouncedSearch, sort, debouncedAdvancedQuery, advancedOpen, page, pageSize, storedFiltersKey);
     const nextText = next.toString();
     writtenSearchRef.current = nextText;
     if (searchParams.toString() !== nextText) {
@@ -208,14 +262,26 @@ export default function WordSearchPage() {
     const current = searchParams.toString();
     if (current === writtenSearchRef.current) return;
     writtenSearchRef.current = current;
-    const next = readSearchParams(searchParams);
+    const next = readSearchParams(searchParams, storedFiltersKey);
+    const tree = next.tree ?? createEmptyGroup();
+    // All in one step and past the debounce, so the page number arrives with its search.
     setSearchText(next.text);
+    setDebouncedSearch(next.text);
     setSort(next.sort);
     setAdvancedOpen(next.advancedOpen);
-    setAdvancedQuery(next.tree ?? createEmptyGroup());
+    setAdvancedQuery(tree);
+    setDebouncedAdvancedQuery(tree);
     setPageSize(next.pageSize);
-    setPage(next.page);
+    setPageState({
+      filterKey: searchFilterKey(next.text, next.sort, next.advancedOpen, tree, next.pageSize),
+      page: next.page,
+    });
+    if (next.filtersLost) notifyFiltersLost();
   }, [searchParams]);
+
+  useEffect(() => {
+    if (initialSearch.filtersLost) notifyFiltersLost();
+  }, [initialSearch]);
 
   const {
     data: attributesData,
@@ -504,7 +570,9 @@ export default function WordSearchPage() {
   };
 
   const handleNewWord = () => {
-    navigate(`/projects/${projectId}/words/new`);
+    navigate(`/projects/${projectId}/words/new`, {
+      state: { listSearch: location.search },
+    });
   };
 
   if (attributesLoading) {

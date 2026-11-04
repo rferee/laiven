@@ -141,14 +141,34 @@ function sameStoredValue(draft: unknown, saved: unknown): boolean {
   return valuesEqual(canonical(draft), canonical(saved));
 }
 
+const DELETED_ATTRIBUTE_KEY = 'deleted:';
+
 /** A version's values by today's identifiers. Older snapshots only hold identifiers. */
 function snapshotValues(snapshot: WordSnapshot, attributes: Attribute[]): Record<string, unknown> {
   const values: Record<string, unknown> = {};
   for (const attr of attributes) {
-    values[attr.identifier] =
-      snapshot.attributeValuesById?.[attr.id] ?? snapshot.attributeValues?.[attr.identifier];
+    // A snapshot with ids is the whole truth. An identifier found in it may have been a
+    // deleted attribute's, since reused, and that value isn't this attribute's.
+    values[attr.identifier] = snapshot.attributeValuesById
+      ? snapshot.attributeValuesById[attr.id]
+      : snapshot.attributeValues?.[attr.identifier];
   }
   return values;
+}
+
+/**
+ * A version's values for comparing, by today's identifiers. A deleted attribute's value
+ * gets a key of its own, as a new attribute may have taken its identifier since.
+ */
+function snapshotDiffValues(snapshot: WordSnapshot, attributes: Attribute[]): Record<string, unknown> {
+  if (!snapshot.attributeValuesById) return snapshot.attributeValues ?? {};
+  const identifiers = new Map(attributes.map((attr) => [attr.id, attr.identifier]));
+  return Object.fromEntries(
+    Object.entries(snapshot.attributeValuesById).map(([id, value]) => [
+      identifiers.get(id) ?? `${DELETED_ATTRIBUTE_KEY}${id}`,
+      value,
+    ]),
+  );
 }
 
 interface AttributeFieldProps {
@@ -784,8 +804,8 @@ function VersionDiff({
   const beforeSnap: WordSnapshot = beforeVersion?.snapshot ?? {};
   const afterSnap: WordSnapshot = afterVersion?.snapshot ?? {};
 
-  const beforeAttrs = beforeSnap.attributeValues ?? {};
-  const afterAttrs = afterSnap.attributeValues ?? {};
+  const beforeAttrs = snapshotDiffValues(beforeSnap, attributes);
+  const afterAttrs = snapshotDiffValues(afterSnap, attributes);
 
   const rows: DiffFieldRow[] = [];
 
@@ -814,7 +834,7 @@ function VersionDiff({
     const afterVal = afterAttrs[key];
 
     const attr = attributes.find((a) => a.identifier === key);
-    const label = attr?.name ?? key;
+    const label = attr?.name ?? (key.startsWith(DELETED_ATTRIBUTE_KEY) ? 'Deleted attribute' : key);
 
     let status: DiffStatus;
     if (!comparing) {
@@ -1229,6 +1249,10 @@ export default function WordEditorPage() {
   const baseRevisionRef = useRef<number | undefined>(undefined);
   const formWordIdRef = useRef(wordId);
   const [saveConflict, setSaveConflict] = useState(false);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
+  // A restore that succeeded, whose word couldn't be read back. The form isn't what's stored.
+  const [unloadedRestore, setUnloadedRestore] = useState<WordRestoreResult | null>(null);
+  const [retryingRestore, setRetryingRestore] = useState(false);
   const [derivativeIssues, setDerivativeIssues] = useState<DerivativeIssue[]>([]);
 
   const [liveValidation, setLiveValidation] =
@@ -1325,6 +1349,7 @@ export default function WordEditorPage() {
     setHasAttemptedSubmit(false);
     setTouchedFields({});
     setSaveConflict(false);
+    setUnloadedRestore(null);
     setDerivativeIssues([]);
     setLiveValidation(null);
     setSelectedVersionId(null);
@@ -1625,40 +1650,48 @@ export default function WordEditorPage() {
     return `${name}: ${reason}`;
   };
 
+  // The restored word is in the cache before the form lets go of its draft, so the form
+  // goes straight to it. Fields are disabled until then. If it can't be read, the form
+  // still holds the old values, which mustn't pass for the stored ones.
+  const finishRestore = async (result: WordRestoreResult) => {
+    const { isError } = await refetchWord();
+    if (isError) {
+      setUnloadedRestore(result);
+      return;
+    }
+    setUnloadedRestore(null);
+    draftVersionRef.current += 1;
+    setSelectedVersionId(null);
+    setFormDirty(false);
+    setSaveConflict(false);
+    setFieldErrors({});
+    setFieldWarnings({});
+    setDerivativeIssues(result.derivativeIssues ?? []);
+
+    notifications.show({
+      title: 'Restored',
+      message: 'Word restored to selected version.',
+      color: 'green',
+      icon: <IconRestore size={16} />,
+    });
+    if (result.droppedValues?.length > 0) {
+      notifications.show({
+        title: 'Some values could not be restored',
+        message: result.droppedValues.map(describeDroppedValue).join(' '),
+        color: 'sunset',
+        icon: <IconAlertTriangle size={16} />,
+        autoClose: false,
+      });
+    }
+    void refetchVersions();
+    void invalidateWordLists(queryClient, projectId!);
+  };
+
   // Restore version mutation
   const restoreMutation = useMutation({
     mutationFn: (versionId: string) =>
       restoreWordVersion(projectId!, wordId!, versionId),
-    onSuccess: async (result) => {
-      // The restored word is in the cache before the form lets go of its draft, so
-      // the form goes straight to it. Fields are disabled until then.
-      await refetchWord();
-      draftVersionRef.current += 1;
-      setSelectedVersionId(null);
-      setFormDirty(false);
-      setSaveConflict(false);
-      setFieldErrors({});
-      setFieldWarnings({});
-      setDerivativeIssues(result.derivativeIssues ?? []);
-
-      notifications.show({
-        title: 'Restored',
-        message: 'Word restored to selected version.',
-        color: 'green',
-        icon: <IconRestore size={16} />,
-      });
-      if (result.droppedValues?.length > 0) {
-        notifications.show({
-          title: 'Some values could not be restored',
-          message: result.droppedValues.map(describeDroppedValue).join(' '),
-          color: 'sunset',
-          icon: <IconAlertTriangle size={16} />,
-          autoClose: false,
-        });
-      }
-      void refetchVersions();
-      void invalidateWordLists(queryClient, projectId!);
-    },
+    onSuccess: finishRestore,
     onError: (err) => {
       const { errors } = responseIssues(err);
       notifications.show({
@@ -1693,7 +1726,8 @@ export default function WordEditorPage() {
     !viewingHistory &&
     !saveConflict &&
     !saveMutation.isPending &&
-    !restoreMutation.isPending;
+    !restoreMutation.isPending &&
+    !unloadedRestore;
 
   // Central save handler that also flags the "attempted submit" state so
   // per-field errors begin to render on failure.
@@ -1769,7 +1803,9 @@ export default function WordEditorPage() {
 
   // Someone else saved this word first. The draft is safe, and the choice is theirs.
   const handleLoadLatest = async () => {
+    setResolvingConflict(true);
     const { isError } = await refetchWord();
+    setResolvingConflict(false);
     if (isError) return;
     draftVersionRef.current += 1;
     setSaveConflict(false);
@@ -1779,12 +1815,17 @@ export default function WordEditorPage() {
   };
 
   const handleOverwrite = async () => {
+    // What was on screen when this was asked for, as one: whatever is typed during the
+    // refresh below is a newer draft, which the save's result must leave alone.
+    const submitted = { values: attributeValues, draftVersion: draftVersionRef.current };
+    setResolvingConflict(true);
     const { data, isError } = await refetchWord();
+    setResolvingConflict(false);
     if (isError || !data) return;
     baseRevisionRef.current = data.revision;
     setSaveConflict(false);
     setHasAttemptedSubmit(true);
-    saveMutation.mutate({ values: attributeValues, draftVersion: draftVersionRef.current });
+    saveMutation.mutate(submitted);
   };
 
   const handleDelete = () => {
@@ -1980,11 +2021,38 @@ export default function WordEditorPage() {
               would replace the other change.
             </Text>
             <Group mt="xs" gap="xs">
-              <Button size="xs" variant="light" onClick={handleLoadLatest}>
+              <Button size="xs" variant="light" onClick={handleLoadLatest} disabled={resolvingConflict}>
                 Discard My Edits and Load Latest
               </Button>
-              <Button size="xs" variant="light" color="red" onClick={handleOverwrite}>
+              <Button size="xs" variant="light" color="red" onClick={handleOverwrite} disabled={resolvingConflict}>
                 Save Mine Over Theirs
+              </Button>
+            </Group>
+          </Alert>
+        )}
+
+        {unloadedRestore && (
+          <Alert
+            color="red"
+            icon={<IconAlertCircle size={16} />}
+            title="Restored, but the word could not be loaded"
+          >
+            <Text size="sm">
+              The version was restored. This page can&apos;t show the result yet, so editing
+              is off until it loads.
+            </Text>
+            <Group mt="xs" gap="xs">
+              <Button
+                size="xs"
+                variant="light"
+                loading={retryingRestore}
+                onClick={async () => {
+                  setRetryingRestore(true);
+                  await finishRestore(unloadedRestore);
+                  setRetryingRestore(false);
+                }}
+              >
+                Try Again
               </Button>
             </Group>
           </Alert>
@@ -2068,7 +2136,7 @@ export default function WordEditorPage() {
                         onBlur={handleFieldBlur}
                         error={viewingHistory ? undefined : visibleFieldErrors[attr.identifier]}
                         warning={viewingHistory ? undefined : visibleFieldWarnings[attr.identifier]}
-                        disabled={viewingHistory || restoreMutation.isPending}
+                        disabled={viewingHistory || restoreMutation.isPending || !!unloadedRestore}
                       />
                     ))
                   )}
@@ -2156,7 +2224,7 @@ export default function WordEditorPage() {
                                 projectId={projectId!}
                                 wordId={wordId!}
                                 onUpdate={handleDerivativeUpdate}
-                                readOnly={viewingHistory}
+                                readOnly={viewingHistory || !!unloadedRestore}
                                 notApplicable={row.notApplicable}
                               />
                             ))}
