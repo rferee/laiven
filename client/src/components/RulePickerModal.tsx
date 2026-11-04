@@ -168,8 +168,8 @@ export default function RulePickerModal({
                             </Badge>
                           </Group>
                           <Text size="xs" c="dimmed">
-                            Nothing is connected to a return node yet, so this rule can't give an
-                            answer. Finish it before linking it.
+                            Nothing is connected to the Pass input of a return node yet, so this
+                            rule can't give an answer. Finish it before linking it.
                           </Text>
                         </Stack>
                         <Button

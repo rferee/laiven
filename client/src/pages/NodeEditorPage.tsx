@@ -30,7 +30,7 @@ import {
   writeGraphDraft,
   type GraphDraft,
 } from '@/node-editor/graphDraft';
-import { graphFingerprint } from '@/node-editor/graphUtils';
+import { graphFingerprint, serializeGraph } from '@/node-editor/graphUtils';
 import { getBuilder, testBuilder, updateBuilder, type Builder } from '@/api/builders';
 import { getRule, testRule, updateRule, type GraphWarning, type Rule } from '@/api/rules';
 import { getVariables } from '@/api/variables';
@@ -83,10 +83,17 @@ function EditorLoader({ projectId, kind, entityId }: { projectId: string; kind: 
     gcTime: 0,
   });
 
-  const reload = useCallback(async () => {
-    const { data } = await query.refetch();
-    if (data) setVersion((current) => current + 1);
-  }, [query]);
+  // A failed refetch still returns the old data, which is no reason to replace anything.
+  const reload = useCallback(
+    async (beforeReplacing?: () => void) => {
+      const { data, isError } = await query.refetch();
+      if (isError || !data) return false;
+      beforeReplacing?.();
+      setVersion((current) => current + 1);
+      return true;
+    },
+    [query],
+  );
 
   if (query.isLoading) {
     return (
@@ -141,7 +148,8 @@ function LoadedEditor({
   kind: EditorKind;
   entityId: string;
   entity: GraphEntity;
-  onReload: () => Promise<void>;
+  /** Starts the editor again from a fresh copy. False if it couldn't be read: nothing changed then. */
+  onReload: (beforeReplacing?: () => void) => Promise<boolean>;
 }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -165,6 +173,7 @@ function LoadedEditor({
   const [testOpen, setTestOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [conflict, setConflict] = useState<NodeGraph | null>(null);
+  const [loadingTheirs, setLoadingTheirs] = useState(false);
   const [saveIssues, setSaveIssues] = useState<ApiErrorDetail[]>([]);
   const [saveWarnings, setSaveWarnings] = useState<GraphWarning[]>([]);
 
@@ -180,7 +189,8 @@ function LoadedEditor({
   const [pendingDraft, setPendingDraft] = useState<GraphDraft | null>(() => {
     if (!canAdminister) return null;
     const stored = readGraphDraft(draftKey);
-    if (stored && graphFingerprint(stored.graph) === graphFingerprint(initialGraph)) return null;
+    const saved = serializeGraph(initialGraph.nodes, initialGraph.edges);
+    if (stored && graphFingerprint(stored.graph) === graphFingerprint(saved)) return null;
     return stored;
   });
   const latest = useRef<{ graph: NodeGraph; dirty: boolean } | null>(null);
@@ -244,7 +254,21 @@ function LoadedEditor({
   const forgetCanvas = () => {
     window.clearTimeout(draftTimer.current);
     latest.current = null;
-    clearGraphDraft(draftKey);
+    // A draft still waiting for an answer is older work, not what is on this canvas.
+    if (pendingDraft === null) clearGraphDraft(draftKey);
+  };
+
+  /** Only once their version has been read: until then the canvas may be all there is. */
+  const loadTheirVersion = async () => {
+    setLoadingTheirs(true);
+    if (await onReload(forgetCanvas)) return;
+    setLoadingTheirs(false);
+    notifications.show({
+      position: NOTIFICATION_POSITION,
+      title: 'Could not load their version',
+      message: 'Your changes are still on the canvas. Please try again.',
+      color: 'red',
+    });
   };
 
   // ── Saving ──
@@ -292,7 +316,9 @@ function LoadedEditor({
   };
 
   const enabledMutation = useMutation({
-    mutationFn: (enabled: boolean) => updateRule(projectId, entityId, { enabled }),
+    // Moves the base of the next graph save, so someone else's change must not be skipped over.
+    mutationFn: (enabled: boolean) =>
+      updateRule(projectId, entityId, { enabled, expectedUpdatedAt: baseUpdatedAt.current }),
     onSuccess: (saved) => {
       baseUpdatedAt.current = saved.updatedAt;
       reportRegeneration(saved.regeneration);
@@ -300,8 +326,18 @@ function LoadedEditor({
       queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'word-rules'] });
       queryClient.invalidateQueries({ queryKey: queryKeys.derivativeTypes(projectId) });
     },
-    onError: (err) => {
+    onError: async (err) => {
       const info = parseApiError(err, 'The rule could not be changed.');
+      // The switch is off while there are unsaved changes, so reloading loses nothing.
+      if (info.code === 'GRAPH_CHANGED' && (await onReload())) {
+        notifications.show({
+          position: NOTIFICATION_POSITION,
+          title: 'Not changed',
+          message: 'Someone else changed this rule, so the latest version is now shown. Check it, then try again.',
+          color: 'red',
+        });
+        return;
+      }
       setSaveIssues(info.details);
       notifications.show({ position: NOTIFICATION_POSITION, title: 'Not changed', message: info.message, color: 'red' });
     },
@@ -470,7 +506,7 @@ function LoadedEditor({
         </Group>
       </Group>
 
-      {pendingDraft && (
+      {pendingDraft && canAdminister && (
         <Alert color="sunset" variant="light" p="xs" style={{ flexShrink: 0 }}>
           <Group justify="space-between" gap="sm">
             <Text size="sm">
@@ -566,7 +602,9 @@ function LoadedEditor({
 
       <Modal
         opened={conflict !== null}
-        onClose={() => setConflict(null)}
+        onClose={() => {
+          if (!loadingTheirs) setConflict(null);
+        }}
         title={`This ${kind} has changed`}
         size="md"
       >
@@ -576,22 +614,21 @@ function LoadedEditor({
             changes are still on the canvas.
           </Text>
           <Group justify="flex-end" gap="sm">
-            <Button variant="default" onClick={() => setConflict(null)}>
+            <Button variant="default" disabled={loadingTheirs} onClick={() => setConflict(null)}>
               Keep editing
             </Button>
             <Button
               variant="light"
-              onClick={() => {
-                setConflict(null);
-                forgetCanvas();
-                void onReload();
-              }}
+              loading={loadingTheirs}
+              disabled={saveMutation.isPending}
+              onClick={() => void loadTheirVersion()}
             >
               Load their version
             </Button>
             <Button
               color="red"
               loading={saveMutation.isPending}
+              disabled={loadingTheirs}
               onClick={() => conflict && void persist(conflict, true)}
             >
               Overwrite with mine

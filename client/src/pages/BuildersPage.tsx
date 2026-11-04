@@ -185,6 +185,7 @@ export default function BuildersPage() {
                           variant="subtle"
                           size="sm"
                           color="blue"
+                          aria-label={`Open ${builder.name} in editor`}
                           onClick={() =>
                             navigate(`/projects/${projectId}/builders/${builder.id}/editor`)
                           }

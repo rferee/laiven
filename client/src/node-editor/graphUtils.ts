@@ -75,8 +75,16 @@ export function serializeGraph(nodes: Node[], edges: Edge[]): NodeGraph {
   };
 }
 
+/**
+ * Sorted keys, because the database stores graphs as jsonb and hands keys back in its own
+ * order: the same graph must give the same text before and after a trip to the server.
+ */
 export function graphFingerprint(graph: NodeGraph): string {
-  return JSON.stringify(graph);
+  return JSON.stringify(graph, (_key, value: unknown) =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : value,
+  );
 }
 
 /** Same as graphFingerprint, but moving a node doesn't change it: results still apply. */
@@ -123,12 +131,19 @@ export function wouldCreateCycle(source: string, target: string, edges: Edge[]):
 }
 
 /**
- * Can this graph give an answer: does a return node of its kind have an incoming edge?
- * Mirrors the server's `missing_terminal`. Without a registry only an empty graph is
- * known to fail, and the server still has the last word.
+ * Can this graph give an answer? A rule's return node needs its Pass input connected, or a
+ * constant `pass` in a stored graph; a Message alone isn't enough. A builder's needs any
+ * connection. Mirrors the server's `terminalCanAnswer`. Without a registry only an empty
+ * graph is known to fail, and the server still has the last word.
  */
 export function hasConnectedTerminal(
-  graph: { nodes?: Array<{ id: string; type: string }>; edges?: Array<{ target: string }> } | null | undefined,
+  graph:
+    | {
+        nodes?: Array<{ id: string; type: string; data?: Record<string, unknown> }>;
+        edges?: Array<{ target: string; targetHandle?: string | null }>;
+      }
+    | null
+    | undefined,
   mode: EditorMode,
   getNodeTypeInfo: (type: string) => NodeTypeInfo | undefined,
   registryLoaded: boolean,
@@ -137,8 +152,10 @@ export function hasConnectedTerminal(
   if (nodes.length === 0) return false;
   if (!registryLoaded) return true;
   const edges = graph?.edges ?? [];
-  return nodes.some(
-    (node) =>
-      getNodeTypeInfo(node.type)?.terminal === mode && edges.some((edge) => edge.target === node.id),
-  );
+  return nodes.some((node) => {
+    if (getNodeTypeInfo(node.type)?.terminal !== mode) return false;
+    const incoming = edges.filter((edge) => edge.target === node.id);
+    if (mode === 'builder') return incoming.length > 0;
+    return incoming.some((edge) => edge.targetHandle === 'pass') || typeof node.data?.pass === 'boolean';
+  });
 }
