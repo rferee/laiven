@@ -126,7 +126,8 @@ function attributeTarget(attr: Attribute, projectId: string): ConditionTarget {
   return {
     label: attr.identifier,
     kind: attr.type === 'integer' ? 'integer' : attr.type === 'boolean' ? 'boolean' : 'text',
-    // one_of values are stored in their option's spelling, which may not be normalized.
+    // one_of values are stored in their option's spelling, which is NFC except in a
+    // database whose encoding kept migration 0003 from normalizing it.
     canonical: attr.type === 'one_of'
       ? (text) => attr.options?.find((option) => normalizeText(option) === text) ?? text
       : undefined,

@@ -48,33 +48,65 @@ WHERE a.id > b.id
 	AND a.attribute_id = b.attribute_id
 	AND a.related_word_id = b.related_word_id;--> statement-breakpoint
 ALTER TABLE "word_relations" ADD CONSTRAINT "wr_word_attr_target_unique" UNIQUE("word_id","attribute_id","related_word_id");--> statement-breakpoint
+-- A one-of option list as new writes store it. Options that become the same text merge
+-- into the first, keeping the order.
+CREATE FUNCTION pg_temp.laiven_clean_options(options jsonb) RETURNS jsonb
+LANGUAGE sql AS $$
+	SELECT coalesce(jsonb_agg(to_jsonb(cleaned.option) ORDER BY cleaned.position), '[]'::jsonb)
+	FROM (
+		SELECT regexp_replace(normalize(item, NFC), '^\s+|\s+$', '', 'g') AS option, min(position) AS position
+		FROM jsonb_array_elements_text(options) WITH ORDINALITY AS items(item, position)
+		GROUP BY 1
+	) cleaned
+	WHERE cleaned.option <> ''
+$$;
+--> statement-breakpoint
 -- Stored text goes through the same normalization as new writes (NFC, trimmed, and
--- an empty string means no value). Existing duplicates this reveals are not removed:
--- they are reported the next time one of those words is saved.
+-- an empty string means no value). That covers one-of options together with the values
+-- spelled after them, so searches and uniqueness checks compare like with like. Existing
+-- duplicates this reveals are not removed: they are reported the next time one of those
+-- words is saved.
 DO $$
 BEGIN
 	IF getdatabaseencoding() = 'UTF8' THEN
-		-- Derivatives were generated from the old text, so these projects regenerate.
+		-- Derivatives were generated from the old text, and a derivative can read another
+		-- one, so projects where any of this changes regenerate.
 		INSERT INTO "project_regeneration" ("project_id", "requested_generation")
 		SELECT DISTINCT w.project_id, 1
 		FROM "word_attribute_values" v
 		JOIN "words" w ON w.id = v.word_id
-		WHERE v.string_value IS NOT NULL
-			AND v.string_value <> regexp_replace(normalize(v.string_value, NFC), '^\s+|\s+$', '', 'g')
+		WHERE v.string_value <> regexp_replace(normalize(v.string_value, NFC), '^\s+|\s+$', '', 'g')
+			OR v.one_of_value <> regexp_replace(normalize(v.one_of_value, NFC), '^\s+|\s+$', '', 'g')
+		UNION
+		SELECT DISTINCT w.project_id, 1
+		FROM "word_derivatives" d
+		JOIN "words" w ON w.id = d.word_id
+		WHERE d.value <> normalize(d.value, NFC)
+			OR d.auto_value <> normalize(d.auto_value, NFC)
 		ON CONFLICT ("project_id") DO NOTHING;
 		UPDATE "word_attribute_values"
 		SET string_value = regexp_replace(normalize(string_value, NFC), '^\s+|\s+$', '', 'g')
-		WHERE string_value IS NOT NULL
-			AND string_value <> regexp_replace(normalize(string_value, NFC), '^\s+|\s+$', '', 'g');
+		WHERE string_value <> regexp_replace(normalize(string_value, NFC), '^\s+|\s+$', '', 'g');
+		UPDATE "word_attribute_values"
+		SET one_of_value = regexp_replace(normalize(one_of_value, NFC), '^\s+|\s+$', '', 'g')
+		WHERE one_of_value <> regexp_replace(normalize(one_of_value, NFC), '^\s+|\s+$', '', 'g');
 		UPDATE "word_derivatives"
 		SET value = normalize(value, NFC)
-		WHERE value IS NOT NULL AND value <> normalize(value, NFC);
+		WHERE value <> normalize(value, NFC);
+		UPDATE "word_derivatives"
+		SET auto_value = normalize(auto_value, NFC)
+		WHERE auto_value <> normalize(auto_value, NFC);
+		UPDATE "attributes"
+		SET options = pg_temp.laiven_clean_options(options)
+		WHERE jsonb_typeof(options) = 'array'
+			AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(options) AS items(item) WHERE jsonb_typeof(item) <> 'string')
+			AND options <> pg_temp.laiven_clean_options(options);
 	END IF;
 END $$;--> statement-breakpoint
 INSERT INTO "project_regeneration" ("project_id", "requested_generation")
 SELECT DISTINCT w.project_id, 1
 FROM "word_attribute_values" v
 JOIN "words" w ON w.id = v.word_id
-WHERE v.string_value = ''
+WHERE v.string_value = '' OR v.one_of_value = ''
 ON CONFLICT ("project_id") DO NOTHING;--> statement-breakpoint
-DELETE FROM "word_attribute_values" WHERE string_value = '';
+DELETE FROM "word_attribute_values" WHERE string_value = '' OR one_of_value = '';

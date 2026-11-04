@@ -19,7 +19,7 @@ const raw = Object.fromEntries(
 // Fail closed: without an explicit NODE_ENV the server applies production rules.
 // The local npm scripts count as development so they work without further setup.
 const NODE_ENV = raw.NODE_ENV
-  ?? (['dev', 'db:seed'].includes(raw.npm_lifecycle_event ?? '') ? 'development' : 'production');
+  ?? (['dev', 'db:seed', 'db:migrate'].includes(raw.npm_lifecycle_event ?? '') ? 'development' : 'production');
 const isLocalEnv = NODE_ENV === 'development' || NODE_ENV === 'test';
 
 const integer = (fallback: number, min: number, max = Number.MAX_SAFE_INTEGER) =>
