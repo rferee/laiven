@@ -1,0 +1,17 @@
+# Throwaway PostgreSQL and Redis for `npm test` in server/. Data lives in tmpfs.
+services:
+  postgres-test:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: laiven
+      POSTGRES_PASSWORD: laiven_test
+      POSTGRES_DB: laiven_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:55432:5432"
+
+  redis-test:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:56379:6379"

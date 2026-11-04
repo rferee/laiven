@@ -1,4 +1,6 @@
 import { db, closeDatabase } from '../connection.js';
+import { env } from '../../utils/env.js';
+import { assertDisposableDatabaseUrl } from '../disposable-db.js';
 import {
   users,
   projects,
@@ -26,34 +28,50 @@ function uid(): string {
   return crypto.randomUUID();
 }
 
-export async function main() {
+export async function main({ reset = false }: { reset?: boolean } = {}) {
   if (process.env.NODE_ENV === 'production') {
     throw new Error('Seed script must not be run in production');
   }
 
   console.log('--- Laiven seed: starting ---');
 
-  // ── 1. Clear existing data (FK-safe order) ──────────────────────────
-  console.log('Clearing existing data...');
-  await db.delete(versions);
-  await db.delete(wordDerivatives);
-  await db.delete(wordRelations);
-  await db.delete(wordAttributeValues);
-  await db.delete(words);
-  await db.delete(derivativeTypeRuleLinks);
-  await db.delete(derivativeTypeDependencies);
-  await db.delete(derivativeTypes);
-  await db.delete(builders);
-  await db.delete(wordRuleLinks);
-  await db.delete(rules);
-  await db.delete(variableItems);
-  await db.delete(variables);
-  await db.delete(attributes);
-  await db.delete(apiKeys);
-  await db.delete(projectMembers);
-  await db.delete(projects);
-  await db.delete(users);
-  console.log('  Done.');
+  if (reset) {
+    // Tests only ever reset a database that is disposable by name.
+    if (process.env.NODE_ENV === 'test') assertDisposableDatabaseUrl(env.DATABASE_URL);
+
+    // ── 1. Clear existing data (FK-safe order) ────────────────────────
+    console.log('Clearing existing data...');
+    await db.transaction(async (tx) => {
+      for (const table of [
+        versions,
+        wordDerivatives,
+        wordRelations,
+        wordAttributeValues,
+        words,
+        derivativeTypeRuleLinks,
+        derivativeTypeDependencies,
+        derivativeTypes,
+        builders,
+        wordRuleLinks,
+        rules,
+        variableItems,
+        variables,
+        attributes,
+        apiKeys,
+        projectMembers,
+        projects,
+        users,
+      ]) {
+        await tx.delete(table);
+      }
+    });
+    console.log('  Done.');
+  } else {
+    const [existing] = await db.select({ id: users.id }).from(users).limit(1);
+    if (existing) {
+      throw new Error('Database already has data. Run with --reset to erase everything and reseed.');
+    }
+  }
 
   // ── 2. Admin user ───────────────────────────────────────────────────
   console.log('Creating admin user...');
@@ -624,7 +642,7 @@ const isDirectRun =
     process.argv[1].endsWith('/seeds/seed.js'));
 
 if (isDirectRun) {
-  main()
+  main({ reset: process.argv.includes('--reset') })
     .then(async () => {
       await closeDatabase();
       process.exit(0);

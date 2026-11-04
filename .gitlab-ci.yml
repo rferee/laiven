@@ -34,15 +34,11 @@ test:backend:
     - name: redis:7-alpine
       alias: redis
   variables:
-    DATABASE_URL: postgresql://laiven:laiven_test@postgres:5432/laiven_test
-    REDIS_URL: redis://redis:6379
-    SESSION_SECRET: laiven-ci-test-session-secret-minimum-32-chars
-    NODE_ENV: test
+    TEST_DATABASE_URL: postgresql://laiven:laiven_test@postgres:5432/laiven_test
+    TEST_REDIS_URL: redis://redis:6379
   script:
     - cd server
     - npm ci
-    - npx drizzle-kit push --force
-    - npm run db:seed
     - npm test
   rules:
     - changes:

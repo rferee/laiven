@@ -89,7 +89,7 @@ beforeAll(async () => {
   }
 
   // Re-seed the database so we always start from a known state
-  await seedDatabase();
+  await seedDatabase({ reset: true });
 
   app = await buildApp();
   await app.ready();

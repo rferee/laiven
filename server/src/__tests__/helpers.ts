@@ -17,7 +17,7 @@ export async function setupTestApp(): Promise<TestContext> {
   if (redis.status !== 'ready' && redis.status !== 'connecting') {
     await redis.connect();
   }
-  await seedDatabase();
+  await seedDatabase({ reset: true });
   const app = await buildApp();
   await app.ready();
 
