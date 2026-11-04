@@ -2,8 +2,6 @@ import axios from 'axios';
 import { markSessionExpired } from '@/api/session';
 import { BASE_PATH } from '@/utils/navigation';
 
-export const SESSION_EXPIRED_EVENT = 'laiven:session-expired';
-
 const apiClient = axios.create({
   baseURL: `${BASE_PATH}/api/v1`,
   withCredentials: true,
@@ -20,6 +18,7 @@ apiClient.interceptors.response.use(
   (error) => {
     const path: string = error.config?.url?.split('?')[0] ?? '';
     if (error.response?.status === 401 && !CREDENTIAL_ROUTES.includes(path)) {
+      error.sessionEnded = true;
       markSessionExpired();
     }
     return Promise.reject(error);

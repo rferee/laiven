@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useState } from 'react';
-import { Outlet, useParams, useNavigate, useLocation } from 'react-router-dom';
+import { Link, Outlet, useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   AppShell,
@@ -210,12 +210,16 @@ export default function AppLayout() {
                 onClick={toggleMobile}
                 hiddenFrom="sm"
                 size="sm"
+                aria-label={mobileOpened ? 'Close navigation' : 'Open navigation'}
+                aria-expanded={mobileOpened}
               />
               <Burger
                 opened={desktopOpened}
                 onClick={toggleDesktop}
                 visibleFrom="sm"
                 size="sm"
+                aria-label={desktopOpened ? 'Close navigation' : 'Open navigation'}
+                aria-expanded={desktopOpened}
               />
             </>
           }
@@ -228,11 +232,9 @@ export default function AppLayout() {
                 crumb.href && i < breadcrumbs.length - 1 ? (
                   <Anchor
                     key={i}
+                    component={Link}
+                    to={crumb.href}
                     size="sm"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      navigate(crumb.href!);
-                    }}
                     style={{ whiteSpace: 'nowrap' }}
                   >
                     {crumb.label}
@@ -257,16 +259,22 @@ export default function AppLayout() {
             </Text>
           </Box>
 
+          {/* Real links, so they take keyboard focus and can open in a new tab. The click
+              also covers choosing the page already shown, where the path doesn't change. */}
           <NavLink
+            component={Link}
+            to={basePath}
             label="Words"
             leftSection={<IconSearch size={18} />}
             active={isWordsActive()}
-            onClick={() => navigate(basePath)}
+            onClick={closeMobile}
             variant="light"
             mb={4}
           />
 
           <NavLink
+            component="button"
+            aria-expanded={configOpen}
             label="Configuration"
             leftSection={<IconAdjustments size={18} />}
             rightSection={
@@ -288,10 +296,12 @@ export default function AppLayout() {
               {configItems.map((item) => (
                 <NavLink
                   key={item.path}
+                  component={Link}
+                  to={`${basePath}/${item.path}`}
                   label={item.label}
                   leftSection={item.icon}
                   active={isActive(item.path)}
-                  onClick={() => navigate(`${basePath}/${item.path}`)}
+                  onClick={closeMobile}
                   variant="light"
                   mb={2}
                 />
@@ -300,6 +310,8 @@ export default function AppLayout() {
           </Collapse>
 
           <NavLink
+            component="button"
+            aria-expanded={rulesOpen}
             label="Rules"
             leftSection={<IconRuler size={18} />}
             rightSection={
@@ -321,10 +333,12 @@ export default function AppLayout() {
               {rulesItems.map((item) => (
                 <NavLink
                   key={item.path}
+                  component={Link}
+                  to={`${basePath}/${item.path}`}
                   label={item.label}
                   leftSection={item.icon}
                   active={isActive(item.path)}
-                  onClick={() => navigate(`${basePath}/${item.path}`)}
+                  onClick={closeMobile}
                   variant="light"
                   mb={2}
                 />
@@ -335,10 +349,12 @@ export default function AppLayout() {
           <Divider my="sm" />
 
           <NavLink
+            component={Link}
+            to={`${basePath}/settings`}
             label="Settings"
             leftSection={<IconSettings size={18} />}
             active={isSettingsActive()}
-            onClick={() => navigate(`${basePath}/settings`)}
+            onClick={closeMobile}
             variant="light"
           />
         </AppShell.Section>

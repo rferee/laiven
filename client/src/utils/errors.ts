@@ -30,6 +30,9 @@ export const NETWORK_ERROR_MESSAGE = 'Cannot reach the server. Check your connec
 
 const GENERIC_ERROR_MESSAGE = 'Something went wrong. Please try again.';
 
+// A form or dialog that failed this way still shows it after signing back in.
+const SESSION_ENDED_MESSAGE = 'Your session had ended, so this did not go through. Please try again.';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -71,7 +74,9 @@ export function parseApiError(err: unknown, fallback: string = GENERIC_ERROR_MES
     code: typeof body.code === 'string' ? body.code : null,
     // A 5xx says nothing useful ("Internal Server Error", or a proxy's page);
     // the caller's fallback at least names what failed.
-    message: text && (status === null || status < 500) ? text : fallback,
+    message: axiosErr.sessionEnded === true
+      ? SESSION_ENDED_MESSAGE
+      : text && (status === null || status < 500) ? text : fallback,
     details: readDetails(body.details),
     isNetworkError: false,
   };

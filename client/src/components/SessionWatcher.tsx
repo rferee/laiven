@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Alert, Button, Group, Modal, PasswordInput, Stack, Text, TextInput } from '@mantine/core';
 import { useForm } from '@mantine/form';
+import { notifications, notificationsStore } from '@mantine/notifications';
 import { useQueryClient } from '@tanstack/react-query';
 import { IconAlertCircle } from '@tabler/icons-react';
 import { login } from '@/api/auth';
@@ -90,6 +91,31 @@ export default function SessionWatcher() {
   const queryClient = useQueryClient();
   const { user, expired } = useSessionState();
 
+  // Pages report their failures with toasts, which draw above this dialog. A failure
+  // while it is open is the session ending, which the dialog already says. The API
+  // client marks the session before any caller sees the error, so this is never late.
+  useEffect(() => {
+    const unsubscribe = notificationsStore.subscribe((state) => {
+      if (!getSessionState().expired) return;
+      for (const toast of state.notifications) {
+        if (toast.color === 'red' && toast.id) notifications.hide(toast.id);
+      }
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
+  // Escape would also close a page dialog behind this one, and lose what was typed in
+  // it. This listener is older than any page dialog's, so it runs first.
+  useEffect(() => {
+    const swallowEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && getSessionState().expired) event.stopImmediatePropagation();
+    };
+    window.addEventListener('keydown', swallowEscape, { capture: true });
+    return () => window.removeEventListener('keydown', swallowEscape, { capture: true });
+  }, []);
+
   useEffect(
     () =>
       subscribeToSessionChanges((message) => {
@@ -119,6 +145,8 @@ export default function SessionWatcher() {
       withCloseButton={false}
       closeOnClickOutside={false}
       closeOnEscape={false}
+      // Above any page dialog that is open, and above the toasts.
+      zIndex={500}
       overlayProps={{ backgroundOpacity: 0.95, blur: 8 }}
     >
       {expired && <SessionExpiredForm email={user?.email ?? ''} />}

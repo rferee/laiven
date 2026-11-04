@@ -75,7 +75,11 @@ export default function DeleteConfirmModal<TVariables>({
   return (
     <Modal
       opened={!!target}
-      onClose={onClose}
+      // While the delete runs the dialog stays, or a failure would have nowhere to show.
+      onClose={() => {
+        if (!mutation.isPending) onClose();
+      }}
+      closeButtonProps={{ disabled: mutation.isPending }}
       title={`Delete ${entityLabel}`}
       size="md"
       centered
