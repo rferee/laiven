@@ -25,6 +25,7 @@ import { wordRuleLinkRoutes } from './modules/rules/word-rule-routes.js';
 import { builderRoutes } from './modules/builders/routes.js';
 import { derivativeTypeRoutes } from './modules/derivatives/routes.js';
 import { wordRoutes } from './modules/words/routes.js';
+import { startRegenerationSweeper, stopRegenerations } from './modules/words/regeneration.js';
 import { searchRoutes } from './modules/search/routes.js';
 import { nodeEngineRoutes } from './modules/node-engine/routes.js';
 
@@ -234,6 +235,7 @@ async function start() {
 
   const shutdown = async () => {
     app.log.info('Shutting down...');
+    await stopRegenerations();
     await app.close();
     await closeRedis();
     await closeDatabase();
@@ -249,6 +251,7 @@ async function start() {
     app.log.info('Migrations complete.');
     await redis.connect();
     await app.listen({ port: env.PORT, host: env.HOST });
+    startRegenerationSweeper(app.log);
     app.log.info(`Laiven server v${VERSION} running at http://${env.HOST}:${env.PORT}`);
     if (env.ENABLE_API_DOCS) {
       app.log.info(`API docs at http://${env.HOST}:${env.PORT}/api/docs`);

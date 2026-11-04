@@ -61,6 +61,7 @@ import {
   resetDerivative,
   type Word,
   type WordVersion,
+  type WordVersionSummary,
   type DerivativeValue,
 } from '@/api/words';
 import {
@@ -1758,7 +1759,7 @@ export default function WordEditorPage() {
 }
 
 interface VersionHistoryPanelProps {
-  versions: WordVersion[];
+  versions: WordVersionSummary[];
   selectedVersionId: string | null;
   onSelectVersion: (id: string | null) => void;
   onRestore: (id: string) => void;

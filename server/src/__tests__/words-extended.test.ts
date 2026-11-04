@@ -281,7 +281,7 @@ describe('Words — Extended', () => {
       const searchRes = await inject(app, adminCookies, {
         method: 'POST',
         url: `/api/v1/projects/${projectId}/words/search`,
-        payload: { query: 'velara' },
+        payload: { text: 'velara' },
       });
       const searchBody = JSON.parse(searchRes.body);
       seededWordId = searchBody.items[0].id;
@@ -289,7 +289,7 @@ describe('Words — Extended', () => {
       const searchRes2 = await inject(app, adminCookies, {
         method: 'POST',
         url: `/api/v1/projects/${projectId}/words/search`,
-        payload: { query: 'thalien' },
+        payload: { text: 'thalien' },
       });
       const searchBody2 = JSON.parse(searchRes2.body);
       secondSeededWordId = searchBody2.items[0].id;
@@ -363,8 +363,8 @@ describe('Words — Extended', () => {
         },
       });
 
-      // Returns 500 (FK violation) — should be 400 with proper validation
-      expect(res.statusCode).toBeGreaterThanOrEqual(400);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().errors[0].attributeId).toBe(singleRelAttrId);
     });
 
     it('12. creates word with multiple_relation array', async () => {
@@ -433,9 +433,7 @@ describe('Words — Extended', () => {
     expect(word.attributeValues.word_type).toBe('Noun');
   });
 
-  it('17. accepts any string for one_of attribute (no server-side option validation)', async () => {
-    // The backend does not enforce one_of options at create time — it accepts any string.
-    // Validation of allowed options is a client-side concern in the current implementation.
+  it('17. rejects a one_of value outside the attribute options', async () => {
     const res = await inject(app, adminCookies, {
       method: 'POST',
       url: `/api/v1/projects/${projectId}/words`,
@@ -448,7 +446,8 @@ describe('Words — Extended', () => {
       },
     });
 
-    expect(res.statusCode).toBe(200);
+    expect(res.statusCode).toBe(400);
+    expect(res.json().errors[0].touchedAttributes).toContain('word_type');
   });
 
   describe('derivative generation', () => {

@@ -10,13 +10,154 @@ import type { NodeGraph } from '../../db/schema/index.js';
 import { executeRule, executeBuilder } from '../node-engine/index.js';
 import type { ExecutionContext } from '../node-engine/types.js';
 import { createVersion } from '../versioning/service.js';
+import type { ChangeType } from '../versioning/service.js';
+import { notFound } from '../../utils/errors.js';
+import { isUuid } from '../../utils/validation.js';
+import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
+
+export { regenerateProjectDerivatives, getRegenerationStatus } from './regeneration.js';
+export type { RegenerationStatus } from './regeneration.js';
 
 export type Attribute = typeof attributes.$inferSelect;
+export type Word = typeof words.$inferSelect;
+export type DerivativeType = typeof derivativeTypes.$inferSelect;
+
+export type AttributeValue = string | number | boolean | string[];
+/** Values after `normalizeAttributeValues`, keyed by attribute identifier. Absent means no value. */
+export type AttributeValues = Record<string, AttributeValue>;
+
+const MAX_INTEGER = 2147483647;
+const MIN_INTEGER = -2147483648;
+const MAX_ONE_OF_LENGTH = 500;
+const MAX_RELATIONS_PER_ATTRIBUTE = 1000;
+
+// ──────────────────────────────────────────────
+// Normalization
+// ──────────────────────────────────────────────
+
+/** The form text is stored and compared in. */
+export function normalizeText(value: string): string {
+  return value.normalize('NFC').trim();
+}
+
+type NormalizedAttribute = { value: AttributeValue | null; error?: string };
+
+function normalizeUuidList(attr: Attribute, raw: unknown[]): NormalizedAttribute {
+  if (raw.length > MAX_RELATIONS_PER_ATTRIBUTE) {
+    return { value: null, error: `${attr.name} can hold at most ${MAX_RELATIONS_PER_ATTRIBUTE} words` };
+  }
+  if (!raw.every(isUuid)) return { value: null, error: `${attr.name} must be a list of word IDs` };
+  const ids = [...new Set((raw as string[]).map((id) => id.toLowerCase()))].sort();
+  return { value: ids.length > 0 ? ids : null };
+}
+
+/**
+ * The one definition of what a submitted value means. Its output, and never the raw
+ * body, reaches validation, storage, generation and responses, so a rule sees the
+ * same value at save time as at the next cascade, which reads it back from the
+ * database. Blank input means no value.
+ */
+export function normalizeAttributeValue(attr: Attribute, raw: unknown): NormalizedAttribute {
+  if (raw === null || raw === undefined) return { value: null };
+
+  switch (attr.type) {
+    case 'string': {
+      if (typeof raw !== 'string') return { value: null, error: `${attr.name} must be text` };
+      return { value: normalizeText(raw) || null };
+    }
+    case 'one_of': {
+      if (typeof raw !== 'string') return { value: null, error: `${attr.name} must be text` };
+      const text = normalizeText(raw);
+      if (!text) return { value: null };
+      if (text.length > MAX_ONE_OF_LENGTH) {
+        return { value: null, error: `${attr.name} must be at most ${MAX_ONE_OF_LENGTH} characters` };
+      }
+      const options = attr.options ?? [];
+      if (options.length === 0) return { value: text };
+      const option = options.find((candidate) => normalizeText(candidate) === text);
+      return option === undefined
+        ? { value: null, error: `${attr.name} must be one of: ${options.join(', ')}` }
+        : { value: option };
+    }
+    case 'integer': {
+      let number: number;
+      if (typeof raw === 'number') {
+        number = raw;
+      } else if (typeof raw === 'string') {
+        const text = raw.trim();
+        if (!text) return { value: null };
+        if (!/^[+-]?\d+$/.test(text)) return { value: null, error: `${attr.name} must be a whole number` };
+        number = Number(text);
+      } else {
+        return { value: null, error: `${attr.name} must be a whole number` };
+      }
+      if (!Number.isInteger(number)) return { value: null, error: `${attr.name} must be a whole number` };
+      if (number > MAX_INTEGER || number < MIN_INTEGER) {
+        return { value: null, error: `${attr.name} is out of range` };
+      }
+      return { value: number };
+    }
+    case 'boolean': {
+      if (typeof raw === 'boolean') return { value: raw };
+      if (raw === '') return { value: null };
+      if (raw === 'true') return { value: true };
+      if (raw === 'false') return { value: false };
+      return { value: null, error: `${attr.name} must be true or false` };
+    }
+    case 'single_relation': {
+      if (raw === '') return { value: null };
+      if (!isUuid(raw)) return { value: null, error: `${attr.name} must be a word ID` };
+      return { value: raw.toLowerCase() };
+    }
+    case 'multiple_relation': {
+      if (raw === '') return { value: null };
+      if (!Array.isArray(raw)) return { value: null, error: `${attr.name} must be a list of word IDs` };
+      return normalizeUuidList(attr, raw);
+    }
+  }
+}
+
+/** Normalizes a body against the attributes. Unknown keys are dropped. */
+export function normalizeAttributeValues(
+  attrs: Attribute[],
+  raw: Record<string, unknown>,
+): { values: AttributeValues; errors: ValidationIssue[] } {
+  const values: AttributeValues = {};
+  const errors: ValidationIssue[] = [];
+  for (const attr of attrs) {
+    const submitted = Object.hasOwn(raw, attr.identifier) ? raw[attr.identifier] : undefined;
+    const { value, error } = normalizeAttributeValue(attr, submitted);
+    if (error) {
+      errors.push({
+        attributeId: attr.id,
+        ruleName: 'Invalid value',
+        message: error,
+        required: true,
+        touchedAttributes: [attr.identifier],
+      });
+    } else if (value !== null) {
+      values[attr.identifier] = value;
+    }
+  }
+  return { values, errors };
+}
+
+// ──────────────────────────────────────────────
+// Validation
+// ──────────────────────────────────────────────
+
+export function loadProjectAttributes(projectId: string, executor: DbExecutor = db): Promise<Attribute[]> {
+  return executor.select()
+    .from(attributes)
+    .where(and(eq(attributes.projectId, projectId), isNull(attributes.deletedAt)))
+    .orderBy(asc(attributes.displayOrder), asc(attributes.id));
+}
 
 async function findUniqueConflict(
+  executor: DbExecutor,
   projectId: string,
-  attr: typeof attributes.$inferSelect,
-  value: unknown,
+  attr: Attribute,
+  value: AttributeValue,
   excludeWordId?: string,
 ): Promise<boolean> {
   // Build a query that matches any non-deleted word in the same project
@@ -34,7 +175,7 @@ async function findUniqueConflict(
   // Choose the right value column based on attribute type
   switch (attr.type) {
     case 'string': {
-      const str = String(value);
+      const str = value as string;
       if (attr.uniqueMode === 'case_insensitive') {
         conditions.push(sql`lower(${wordAttributeValues.stringValue}) = lower(${str})`);
       } else {
@@ -43,20 +184,20 @@ async function findUniqueConflict(
       break;
     }
     case 'one_of':
-      conditions.push(eq(wordAttributeValues.oneOfValue, String(value)));
+      conditions.push(eq(wordAttributeValues.oneOfValue, value as string));
       break;
     case 'integer':
-      conditions.push(eq(wordAttributeValues.integerValue, Number(value)));
+      conditions.push(eq(wordAttributeValues.integerValue, value as number));
       break;
     case 'boolean':
-      conditions.push(eq(wordAttributeValues.booleanValue, Boolean(value)));
+      conditions.push(eq(wordAttributeValues.booleanValue, value as boolean));
       break;
     default:
       // Unique is not supported for relations
       return false;
   }
 
-  const rows = await db
+  const rows = await executor
     .select({ wordId: wordAttributeValues.wordId })
     .from(wordAttributeValues)
     .innerJoin(words, eq(wordAttributeValues.wordId, words.id))
@@ -66,9 +207,26 @@ async function findUniqueConflict(
   return rows.length > 0;
 }
 
+/**
+ * Serializes writers of the same unique value until commit, so the conflict check
+ * that follows sees any word committed first. Unique modes are a per-attribute
+ * setting over soft-deletable words, which a database index can't express. Attributes
+ * arrive in a fixed order, so two writers can't take these locks in opposite orders.
+ */
+export async function lockUniqueValues(tx: Transaction, attrs: Attribute[], values: AttributeValues) {
+  for (const attr of attrs) {
+    if (attr.uniqueMode === 'off' || values[attr.identifier] === undefined) continue;
+    const text = String(values[attr.identifier]);
+    const key = attr.uniqueMode === 'case_insensitive' ? sql`lower(${text})` : sql`${text}::text`;
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`unique:${attr.id}:`} || ${key}, 0))`);
+  }
+}
+
 export interface RuleEvaluationResult {
   ruleId: string;
   ruleName: string;
+  /** 'error' means the rule could not run: neither a pass nor a fail. */
+  status: 'pass' | 'fail' | 'error';
   pass: boolean;
   required: boolean;
   message?: string;
@@ -84,6 +242,8 @@ export interface ValidationIssue {
   // Present for field-level issues (required/unique) that originate from an
   // attribute directly rather than from a rule.
   attributeId?: string;
+  /** True when a rule could not be evaluated, as opposed to the word failing it. */
+  errored?: boolean;
 }
 
 export interface ValidationResult {
@@ -99,15 +259,18 @@ export interface VariableContext {
   items: unknown[];
 }
 
-export async function loadVariablesMap(projectId: string): Promise<Record<string, VariableContext>> {
-  const vars = await db.select().from(variables)
+export async function loadVariablesMap(
+  projectId: string,
+  executor: DbExecutor = db,
+): Promise<Record<string, VariableContext>> {
+  const vars = await executor.select().from(variables)
     .where(and(eq(variables.projectId, projectId), isNull(variables.deletedAt)));
 
   if (vars.length === 0) return {};
 
   // Batch-load all variable items in one query instead of N individual queries
   const varIds = vars.map(v => v.id);
-  const allItems = await db.select().from(variableItems)
+  const allItems = await executor.select().from(variableItems)
     .where(inArray(variableItems.variableId, varIds))
     .orderBy(asc(variableItems.displayOrder));
 
@@ -134,53 +297,100 @@ export async function loadVariablesMap(projectId: string): Promise<Record<string
   return map;
 }
 
+/** Relation targets must be live words of this project, other than the word itself. */
+async function checkRelationTargets(
+  executor: DbExecutor,
+  projectId: string,
+  attrs: Attribute[],
+  values: AttributeValues,
+  wordId: string | undefined,
+): Promise<ValidationIssue[]> {
+  const relationAttrs = attrs.filter((attr) => (
+    (attr.type === 'single_relation' || attr.type === 'multiple_relation') && values[attr.identifier] !== undefined
+  ));
+  if (relationAttrs.length === 0) return [];
+
+  const targetsOf = (attr: Attribute) => [values[attr.identifier]].flat() as string[];
+  const ids = [...new Set(relationAttrs.flatMap(targetsOf))];
+  const live = await executor.select({ id: words.id }).from(words)
+    .where(and(eq(words.projectId, projectId), isNull(words.deletedAt), inArray(words.id, ids)));
+  const liveIds = new Set(live.map((row) => row.id));
+
+  const issues: ValidationIssue[] = [];
+  for (const attr of relationAttrs) {
+    const targets = targetsOf(attr);
+    let message: string | undefined;
+    if (wordId && targets.includes(wordId)) {
+      message = `${attr.name} cannot refer to the word itself`;
+    } else if (targets.some((id) => !liveIds.has(id))) {
+      message = `${attr.name} refers to a word that does not exist in this project`;
+    }
+    if (message) {
+      issues.push({
+        attributeId: attr.id,
+        ruleName: 'Invalid value',
+        message,
+        required: true,
+        touchedAttributes: [attr.identifier],
+      });
+    }
+  }
+  return issues;
+}
+
+interface ValidationOptions {
+  excludeWordId?: string;
+  executor?: DbExecutor;
+  attrs?: Attribute[];
+}
+
 /** The authoritative word validation routine. Used at save time AND by the
- * live validation endpoint so the two can never diverge. */
+ * live validation endpoint so the two can never diverge. `values` is the
+ * normalized form of the input, the only form a caller may store. */
 export async function runWordValidation(
   projectId: string,
   attrValues: Record<string, unknown>,
-  excludeWordId?: string,
-): Promise<ValidationResult> {
-  const result: ValidationResult = {
-    valid: true,
-    errors: [],
+  { excludeWordId, executor = db, attrs }: ValidationOptions = {},
+): Promise<ValidationResult & { values: AttributeValues }> {
+  const allAttrs = attrs ?? await loadProjectAttributes(projectId, executor);
+  const { values, errors: valueErrors } = normalizeAttributeValues(allAttrs, attrValues);
+
+  const result: ValidationResult & { values: AttributeValues } = {
+    valid: valueErrors.length === 0,
+    errors: valueErrors,
     warnings: [],
     ruleResults: [],
+    values,
   };
+  const invalidAttributes = new Set(valueErrors.map((issue) => issue.attributeId));
 
   // Check required attributes
-  const allAttrs = await db.select()
-    .from(attributes)
-    .where(and(eq(attributes.projectId, projectId), isNull(attributes.deletedAt)));
-
   for (const attr of allAttrs) {
-    if (attr.required) {
-      const value = attrValues[attr.identifier];
-      if (value === null || value === undefined || value === '') {
-        result.valid = false;
-        result.errors.push({
-          attributeId: attr.id,
-          ruleName: 'Required',
-          message: `${attr.name} is required`,
-          required: true,
-          touchedAttributes: [attr.identifier],
-        });
-      }
+    if (attr.required && values[attr.identifier] === undefined && !invalidAttributes.has(attr.id)) {
+      result.valid = false;
+      result.errors.push({
+        attributeId: attr.id,
+        ruleName: 'Required',
+        message: `${attr.name} is required`,
+        required: true,
+        touchedAttributes: [attr.identifier],
+      });
     }
+  }
+
+  const relationIssues = await checkRelationTargets(executor, projectId, allAttrs, values, excludeWordId);
+  if (relationIssues.length > 0) {
+    result.valid = false;
+    result.errors.push(...relationIssues);
   }
 
   // Check uniqueness constraints
   for (const attr of allAttrs) {
     if (attr.uniqueMode === 'off') continue;
-    const value = attrValues[attr.identifier];
-    if (value === null || value === undefined || value === '') continue;
+    const value = values[attr.identifier];
+    if (value === undefined) continue;
 
-    const conflict = await findUniqueConflict(
-      projectId,
-      attr,
-      value,
-      excludeWordId,
-    );
+    const conflict = await findUniqueConflict(executor, projectId, attr, value, excludeWordId);
     if (conflict) {
       result.valid = false;
       result.errors.push({
@@ -197,7 +407,7 @@ export async function runWordValidation(
   // the link's displayOrder. Note: we intentionally DO NOT break on the first
   // required failure — the caller wants to see every rule result at once so
   // the live validation panel is exhaustive.
-  const linkedRules = await db
+  const linkedRules = await executor
     .select({
       ruleId: rules.id,
       ruleName: rules.name,
@@ -214,32 +424,38 @@ export async function runWordValidation(
     ))
     .orderBy(asc(wordRuleLinks.displayOrder));
 
-  const variablesMap = await loadVariablesMap(projectId);
+  const variablesMap = await loadVariablesMap(projectId, executor);
 
   const context: ExecutionContext = {
-    attributeValues: attrValues,
+    attributeValues: values,
     variables: variablesMap,
   };
 
   for (const linked of linkedRules) {
     const ruleResult = executeRule(linked.ruleGraph as NodeGraph, context);
+    const errored = ruleResult.status === 'error';
+    const message = errored
+      ? `Rule "${linked.ruleName}" could not be evaluated: ${ruleResult.error ?? 'unknown error'}`
+      : ruleResult.message;
 
     result.ruleResults.push({
       ruleId: linked.ruleId,
       ruleName: linked.ruleName,
+      status: ruleResult.status,
       pass: ruleResult.pass,
       required: linked.required,
-      message: ruleResult.message,
+      message,
       touchedAttributes: ruleResult.touchedAttributes,
     });
 
-    if (!ruleResult.pass) {
+    if (ruleResult.status !== 'pass') {
       const issue: ValidationIssue = {
         ruleId: linked.ruleId,
         ruleName: linked.ruleName,
-        message: ruleResult.message,
+        message,
         required: linked.required,
         touchedAttributes: ruleResult.touchedAttributes,
+        ...(errored ? { errored: true } : {}),
       };
       if (linked.required) {
         result.valid = false;
@@ -253,147 +469,567 @@ export async function runWordValidation(
   return result;
 }
 
-export async function generateDerivatives(
+// ──────────────────────────────────────────────
+// Reading words
+// ──────────────────────────────────────────────
+
+export interface WordValues {
+  byIdentifier: AttributeValues;
+  /** Survives an attribute rename, which changes the identifier. Stored in snapshots. */
+  byId: Record<string, AttributeValue>;
+}
+
+/**
+ * Attribute values of a batch of words, in the shape normalization produces. Values
+ * of deleted attributes, and relations to deleted or foreign words, don't exist as
+ * far as anything above this function is concerned.
+ */
+export async function loadWordValues(
+  executor: DbExecutor,
   projectId: string,
-  wordId: string,
-  attrValues: Record<string, unknown>,
-  existingDerivatives?: Map<string, { value: string | null; userModified: boolean }>,
+  attrs: Attribute[],
+  wordIds: string[],
+): Promise<Map<string, WordValues>> {
+  const result = new Map<string, WordValues>(wordIds.map((id) => [id, { byIdentifier: {}, byId: {} }]));
+  if (wordIds.length === 0) return result;
+
+  const attrById = new Map(attrs.map((attr) => [attr.id, attr]));
+  const set = (wordId: string, attr: Attribute, value: AttributeValue) => {
+    const entry = result.get(wordId)!;
+    entry.byIdentifier[attr.identifier] = value;
+    entry.byId[attr.id] = value;
+  };
+
+  const [scalars, relations] = await Promise.all([
+    executor.select().from(wordAttributeValues).where(inArray(wordAttributeValues.wordId, wordIds)),
+    executor.select({
+      wordId: wordRelations.wordId,
+      attributeId: wordRelations.attributeId,
+      relatedWordId: wordRelations.relatedWordId,
+    })
+      .from(wordRelations)
+      .innerJoin(words, eq(wordRelations.relatedWordId, words.id))
+      .where(and(
+        inArray(wordRelations.wordId, wordIds),
+        eq(words.projectId, projectId),
+        isNull(words.deletedAt),
+      ))
+      .orderBy(asc(wordRelations.relatedWordId)),
+  ]);
+
+  for (const row of scalars) {
+    const attr = attrById.get(row.attributeId);
+    if (!attr) continue;
+
+    let value: AttributeValue | null;
+    switch (attr.type) {
+      case 'one_of': value = row.oneOfValue; break;
+      case 'integer': value = row.integerValue; break;
+      case 'boolean': value = row.booleanValue; break;
+      default: value = row.stringValue;
+    }
+    if (value !== null) set(row.wordId, attr, value);
+  }
+
+  for (const row of relations) {
+    const attr = attrById.get(row.attributeId);
+    if (!attr) continue;
+
+    if (attr.type === 'single_relation') {
+      if (result.get(row.wordId)!.byId[attr.id] === undefined) set(row.wordId, attr, row.relatedWordId);
+    } else if (attr.type === 'multiple_relation') {
+      const existing = (result.get(row.wordId)!.byId[attr.id] as string[] | undefined) ?? [];
+      existing.push(row.relatedWordId);
+      set(row.wordId, attr, existing);
+    }
+  }
+
+  return result;
+}
+
+export interface WordDerivativeResponse {
+  derivativeTypeId: string;
+  name: string;
+  identifier: string;
+  value: string | null;
+  autoValue: string | null;
+  userModified: boolean;
+  isUserModified: boolean;
+  suggestedValue: string | null;
+}
+
+/** Derivatives as the API shows them: live types of this project, applicable rows only. */
+async function loadDerivativeResponses(
+  executor: DbExecutor,
+  projectId: string,
+  wordIds: string[],
+): Promise<Map<string, WordDerivativeResponse[]>> {
+  const result = new Map<string, WordDerivativeResponse[]>(wordIds.map((id) => [id, []]));
+  if (wordIds.length === 0) return result;
+
+  const rows = await executor.select({
+    wordId: wordDerivatives.wordId,
+    derivativeTypeId: wordDerivatives.derivativeTypeId,
+    value: wordDerivatives.value,
+    autoValue: wordDerivatives.autoValue,
+    userModified: wordDerivatives.userModified,
+    typeName: derivativeTypes.name,
+    typeIdentifier: derivativeTypes.identifier,
+  })
+    .from(wordDerivatives)
+    .innerJoin(derivativeTypes, eq(wordDerivatives.derivativeTypeId, derivativeTypes.id))
+    .where(and(
+      inArray(wordDerivatives.wordId, wordIds),
+      eq(wordDerivatives.applicable, true),
+      eq(derivativeTypes.projectId, projectId),
+      isNull(derivativeTypes.deletedAt),
+    ))
+    .orderBy(asc(derivativeTypes.displayOrder), asc(derivativeTypes.id));
+
+  for (const d of rows) {
+    result.get(d.wordId)!.push({
+      derivativeTypeId: d.derivativeTypeId,
+      name: d.typeName,
+      identifier: d.typeIdentifier,
+      value: d.value,
+      autoValue: d.autoValue,
+      userModified: d.userModified,
+      // camelCase alias the frontend expects
+      isUserModified: d.userModified,
+      suggestedValue: d.userModified && d.autoValue !== d.value ? d.autoValue : null,
+    });
+  }
+  return result;
+}
+
+export async function getWordDerivativesResponse(executor: DbExecutor, projectId: string, wordId: string) {
+  return (await loadDerivativeResponses(executor, projectId, [wordId])).get(wordId)!;
+}
+
+/**
+ * The one word shape of the API, used by list, get and search. Takes rows already
+ * filtered to the project and keeps their order. Query cost is fixed per batch.
+ */
+export async function loadEnrichedWords<T extends { id: string }>(
+  executor: DbExecutor,
+  projectId: string,
+  attrs: Attribute[],
+  rows: T[],
 ) {
-  // Wrap the per-type loop in a transaction so a partial failure (bad rule
-  // graph, builder throw, DB error mid-loop) rolls back and we don't leave
-  // the word in a half-reconciled state with some derivatives stale and
-  // others fresh.
-  await db.transaction(async (tx) => {
-    const types = await tx.select()
-      .from(derivativeTypes)
-      .where(and(eq(derivativeTypes.projectId, projectId), isNull(derivativeTypes.deletedAt)));
+  const ids = rows.map((row) => row.id);
+  const [values, derivatives] = await Promise.all([
+    loadWordValues(executor, projectId, attrs, ids),
+    loadDerivativeResponses(executor, projectId, ids),
+  ]);
+  return rows.map((row) => ({
+    ...row,
+    attributeValues: values.get(row.id)!.byIdentifier,
+    derivatives: derivatives.get(row.id)!,
+  }));
+}
 
-    const variablesMap = await loadVariablesMap(projectId);
+/** Relation rows of a word, without those pointing at deleted or foreign words. */
+export async function getWordRelationsResponse(executor: DbExecutor, projectId: string, wordId: string) {
+  return executor.select({
+    attributeId: wordRelations.attributeId,
+    relatedWordId: wordRelations.relatedWordId,
+  })
+    .from(wordRelations)
+    .innerJoin(words, eq(wordRelations.relatedWordId, words.id))
+    .where(and(
+      eq(wordRelations.wordId, wordId),
+      eq(words.projectId, projectId),
+      isNull(words.deletedAt),
+    ))
+    .orderBy(asc(wordRelations.attributeId), asc(wordRelations.relatedWordId));
+}
 
-    // Build dependency graph to determine execution order
-    const deps = await tx.select().from(derivativeTypeDependencies);
-    const orderedTypes = topologicalSortDerivatives(types, deps);
+/** User-modified values the word currently isn't eligible for. Kept, not shown as derivatives. */
+export async function getInapplicableOverrides(executor: DbExecutor, projectId: string, wordId: string) {
+  return executor.select({
+    derivativeTypeId: wordDerivatives.derivativeTypeId,
+    name: derivativeTypes.name,
+    identifier: derivativeTypes.identifier,
+    value: wordDerivatives.value,
+  })
+    .from(wordDerivatives)
+    .innerJoin(derivativeTypes, eq(wordDerivatives.derivativeTypeId, derivativeTypes.id))
+    .where(and(
+      eq(wordDerivatives.wordId, wordId),
+      eq(wordDerivatives.applicable, false),
+      eq(derivativeTypes.projectId, projectId),
+      isNull(derivativeTypes.deletedAt),
+    ));
+}
 
-    const derivativeValues: Record<string, string | null> = {};
+// ──────────────────────────────────────────────
+// Writing words
+// ──────────────────────────────────────────────
 
-    for (const dtype of orderedTypes) {
-      // Check applicability via the library rule link table
-      const appRules = await tx
-        .select({
-          graph: rules.graph,
-          required: derivativeTypeRuleLinks.required,
-        })
-        .from(derivativeTypeRuleLinks)
-        .innerJoin(rules, eq(derivativeTypeRuleLinks.ruleId, rules.id))
-        .where(and(
-          eq(derivativeTypeRuleLinks.derivativeTypeId, dtype.id),
-          isNull(rules.deletedAt),
-          eq(rules.enabled, true),
-        ))
-        .orderBy(asc(derivativeTypeRuleLinks.displayOrder));
+/**
+ * Locks a live word of this project until the transaction ends, or throws 404. Every
+ * write to a word's attributes, derivatives or versions starts here, cascade batches
+ * included, so state read after this call can't be overwritten by a concurrent writer.
+ * NO KEY UPDATE, as FOR UPDATE would also block foreign key checks from other words
+ * that point at this one.
+ */
+export async function lockProjectWord(tx: Transaction, projectId: string, wordId: string): Promise<Word> {
+  const [word] = await tx.select().from(words)
+    .where(and(eq(words.id, wordId), eq(words.projectId, projectId), isNull(words.deletedAt)))
+    .for('no key update');
+  if (!word) throw notFound('Word not found');
+  return word;
+}
 
-      let applicable = true;
-      if (appRules.length > 0) {
-        const context: ExecutionContext = {
-          attributeValues: attrValues,
-          derivativeValues,
-          variables: variablesMap,
-        };
+/** Replaces the word's values for the given attributes. Those of deleted attributes stay. */
+export async function saveAttributeValues(
+  tx: Transaction,
+  wordId: string,
+  attrs: Attribute[],
+  values: AttributeValues,
+) {
+  const attrIds = attrs.map((attr) => attr.id);
+  if (attrIds.length === 0) return;
 
-        for (const appRule of appRules) {
-          const result = executeRule(appRule.graph as NodeGraph, context);
-          // Only required links block applicability; optional links are
-          // informational and don't prevent the derivative from generating.
-          if (!result.pass && appRule.required) {
-            applicable = false;
-            break;
-          }
+  await tx.delete(wordAttributeValues)
+    .where(and(eq(wordAttributeValues.wordId, wordId), inArray(wordAttributeValues.attributeId, attrIds)));
+  await tx.delete(wordRelations)
+    .where(and(eq(wordRelations.wordId, wordId), inArray(wordRelations.attributeId, attrIds)));
+
+  const scalarRows: Array<typeof wordAttributeValues.$inferInsert> = [];
+  const relationRows: Array<typeof wordRelations.$inferInsert> = [];
+  for (const attr of attrs) {
+    const value = values[attr.identifier];
+    if (value === undefined) continue;
+
+    switch (attr.type) {
+      case 'single_relation':
+      case 'multiple_relation':
+        for (const relatedWordId of [value].flat() as string[]) {
+          relationRows.push({ wordId, attributeId: attr.id, relatedWordId });
         }
+        break;
+      case 'string':
+        scalarRows.push({ wordId, attributeId: attr.id, stringValue: value as string });
+        break;
+      case 'one_of':
+        scalarRows.push({ wordId, attributeId: attr.id, oneOfValue: value as string });
+        break;
+      case 'integer':
+        scalarRows.push({ wordId, attributeId: attr.id, integerValue: value as number });
+        break;
+      case 'boolean':
+        scalarRows.push({ wordId, attributeId: attr.id, booleanValue: value as boolean });
+        break;
+    }
+  }
+  if (scalarRows.length > 0) await tx.insert(wordAttributeValues).values(scalarRows);
+  if (relationRows.length > 0) await tx.insert(wordRelations).values(relationRows);
+}
+
+// ──────────────────────────────────────────────
+// Derivative generation
+// ──────────────────────────────────────────────
+
+interface ApplicabilityRule {
+  ruleName: string;
+  graph: NodeGraph;
+  required: boolean;
+}
+
+/** Everything generation reads apart from the word itself. */
+export interface GenerationConfig {
+  /** Live types of the project in dependency order. */
+  types: DerivativeType[];
+  /** Types the order can't place: in a dependency cycle or downstream of one. */
+  unordered: DerivativeType[];
+  applicability: Map<string, ApplicabilityRule[]>;
+  /** Live builders of this project. A type pointing anywhere else has no usable graph. */
+  builderGraphs: Map<string, NodeGraph>;
+  /** Identifiers of the derivatives each type reads, declared or wired in a graph. */
+  reads: Map<string, Set<string>>;
+  variables: Record<string, VariableContext>;
+}
+
+function derivativesReadBy(graph: NodeGraph): string[] {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  return nodes
+    .filter((node) => node?.type === 'derivative_input' && typeof node.data?.derivativeIdentifier === 'string')
+    .map((node) => node.data.derivativeIdentifier as string);
+}
+
+export async function loadGenerationConfig(executor: DbExecutor, projectId: string): Promise<GenerationConfig> {
+  const [liveTypes, deps, links, liveBuilders, variablesMap] = await Promise.all([
+    executor.select().from(derivativeTypes)
+      .where(and(eq(derivativeTypes.projectId, projectId), isNull(derivativeTypes.deletedAt)))
+      .orderBy(asc(derivativeTypes.displayOrder), asc(derivativeTypes.id)),
+    executor.select({
+      derivativeTypeId: derivativeTypeDependencies.derivativeTypeId,
+      dependsOnId: derivativeTypeDependencies.dependsOnId,
+    })
+      .from(derivativeTypeDependencies)
+      .innerJoin(derivativeTypes, eq(derivativeTypeDependencies.derivativeTypeId, derivativeTypes.id))
+      .where(eq(derivativeTypes.projectId, projectId)),
+    executor.select({
+      derivativeTypeId: derivativeTypeRuleLinks.derivativeTypeId,
+      ruleName: rules.name,
+      graph: rules.graph,
+      required: derivativeTypeRuleLinks.required,
+    })
+      .from(derivativeTypeRuleLinks)
+      .innerJoin(rules, eq(derivativeTypeRuleLinks.ruleId, rules.id))
+      .innerJoin(derivativeTypes, eq(derivativeTypeRuleLinks.derivativeTypeId, derivativeTypes.id))
+      .where(and(
+        eq(derivativeTypes.projectId, projectId),
+        eq(rules.projectId, projectId),
+        isNull(rules.deletedAt),
+        eq(rules.enabled, true),
+      ))
+      .orderBy(asc(derivativeTypeRuleLinks.displayOrder)),
+    executor.select({ id: builders.id, graph: builders.graph }).from(builders)
+      .where(and(eq(builders.projectId, projectId), isNull(builders.deletedAt))),
+    loadVariablesMap(projectId, executor),
+  ]);
+
+  const applicability = new Map<string, ApplicabilityRule[]>();
+  for (const link of links) {
+    const list = applicability.get(link.derivativeTypeId) ?? [];
+    list.push({ ruleName: link.ruleName, graph: link.graph as NodeGraph, required: link.required });
+    applicability.set(link.derivativeTypeId, list);
+  }
+
+  const builderGraphs = new Map(liveBuilders.map((row) => [row.id, row.graph as NodeGraph]));
+  const typeById = new Map(liveTypes.map((type) => [type.id, type]));
+
+  const reads = new Map<string, Set<string>>();
+  for (const type of liveTypes) {
+    const builderGraph = type.builderId ? builderGraphs.get(type.builderId) : undefined;
+    reads.set(type.id, new Set([
+      ...(builderGraph ? derivativesReadBy(builderGraph) : []),
+      ...(applicability.get(type.id) ?? []).flatMap((rule) => derivativesReadBy(rule.graph)),
+    ]));
+  }
+  for (const dep of deps) {
+    const dependsOn = typeById.get(dep.dependsOnId);
+    if (dependsOn) reads.get(dep.derivativeTypeId)?.add(dependsOn.identifier);
+  }
+
+  const { sorted, unordered } = topologicalSortDerivatives(liveTypes, deps);
+  return { types: sorted, unordered, applicability, builderGraphs, reads, variables: variablesMap };
+}
+
+/** A word's derivative row as generation sees it. */
+export interface StoredDerivative {
+  derivativeTypeId: string;
+  value: string | null;
+  autoValue: string | null;
+  userModified: boolean;
+  applicable: boolean;
+}
+
+/** A derivative type generation left alone on this word, and why. */
+export interface DerivativeIssue {
+  derivativeTypeId: string;
+  identifier: string;
+  stage: 'applicability' | 'builder' | 'dependency';
+  error: string;
+}
+
+export interface ComputedDerivatives {
+  /** Rows to insert or change. Unchanged rows are not listed. */
+  upserts: StoredDerivative[];
+  /** Types whose row is to be removed: never a user-modified one. */
+  deletes: string[];
+  issues: DerivativeIssue[];
+  /** The rows once the changes are applied. */
+  rows: StoredDerivative[];
+}
+
+function sameDerivative(a: StoredDerivative, b: StoredDerivative): boolean {
+  return a.value === b.value
+    && a.autoValue === b.autoValue
+    && a.userModified === b.userModified
+    && a.applicable === b.applicable;
+}
+
+/**
+ * What a word's derivatives should be. Decides, and writes nothing.
+ *
+ * An engine error means the answer is unknown, which is different from "not applicable"
+ * and from "no value", so that type's row stays exactly as it is, and types reading it
+ * are held back as well instead of being computed from a missing input. A user-modified
+ * value is never replaced or removed: if the word stops being eligible it is only marked
+ * inapplicable.
+ */
+export function computeWordDerivatives(
+  config: GenerationConfig,
+  attrValues: AttributeValues,
+  stored: Map<string, StoredDerivative>,
+): ComputedDerivatives {
+  const next = new Map(stored);
+  const upserts: StoredDerivative[] = [];
+  const deletes: string[] = [];
+  const issues: DerivativeIssue[] = [];
+  const unknown = new Set<string>();
+  const derivativeValues: Record<string, string | null> = {};
+  const context: ExecutionContext = { attributeValues: attrValues, derivativeValues, variables: config.variables };
+
+  const write = (row: StoredDerivative) => {
+    const current = stored.get(row.derivativeTypeId);
+    next.set(row.derivativeTypeId, row);
+    if (!current || !sameDerivative(current, row)) upserts.push(row);
+  };
+  const holdBack = (type: DerivativeType, stage: DerivativeIssue['stage'], error: string) => {
+    unknown.add(type.identifier);
+    issues.push({ derivativeTypeId: type.id, identifier: type.identifier, stage, error });
+  };
+
+  for (const type of config.unordered) {
+    holdBack(type, 'dependency', 'Part of a dependency cycle, or depends on a type that is');
+  }
+
+  for (const type of config.types) {
+    const current = stored.get(type.id);
+
+    const blockedBy = [...(config.reads.get(type.id) ?? [])].find((identifier) => unknown.has(identifier));
+    if (blockedBy !== undefined) {
+      holdBack(type, 'dependency', `Depends on "${blockedBy}", which could not be evaluated`);
+      continue;
+    }
+
+    // Applicability: every required rule runs, because an error in any of them means
+    // the outcome is unknown even when another one fails. Optional links are
+    // informational and never affect the outcome.
+    const required = (config.applicability.get(type.id) ?? []).filter((rule) => rule.required);
+    const results = required.map((rule) => ({ rule, result: executeRule(rule.graph, context) }));
+    const errored = results.find(({ result }) => result.status === 'error');
+    if (errored) {
+      holdBack(type, 'applicability', `Rule "${errored.rule.ruleName}": ${errored.result.error ?? 'could not be evaluated'}`);
+      continue;
+    }
+
+    if (results.some(({ result }) => result.status === 'fail')) {
+      if (current?.userModified) {
+        write({ ...current, applicable: false });
+      } else if (current) {
+        // An automatic value is reproduced when the word becomes eligible again.
+        next.delete(type.id);
+        deletes.push(type.id);
       }
+      continue;
+    }
 
-      if (!applicable) {
-        // Remove any existing derivative row for this type — the word is
-        // no longer eligible (e.g. applicability rules changed). Without
-        // this, stale derivative values persist and the frontend shows
-        // them even though the type no longer applies.
-        await tx.delete(wordDerivatives)
-          .where(and(
-            eq(wordDerivatives.wordId, wordId),
-            eq(wordDerivatives.derivativeTypeId, dtype.id),
-          ));
-        continue;
-      }
-
-      // Run builder
-      let autoValue: string | null = null;
-      if (dtype.builderId) {
-        const builder = await tx.query.builders.findFirst({
-          where: eq(builders.id, dtype.builderId),
-        });
-
-        if (builder) {
-          const context: ExecutionContext = {
-            attributeValues: attrValues,
-            derivativeValues,
-            variables: variablesMap,
-          };
-
-          const result = executeBuilder(builder.graph as NodeGraph, context);
-          autoValue = result.value;
-        }
-      }
-
-      // Check existing derivative
-      const existing = existingDerivatives?.get(dtype.id);
-
-      // Look up any existing row for this word+type (may have been deleted
-      // during a restore flow, so we can't rely on the map alone).
-      const existingDeriv = await tx.query.wordDerivatives.findFirst({
-        where: and(
-          eq(wordDerivatives.wordId, wordId),
-          eq(wordDerivatives.derivativeTypeId, dtype.id),
-        ),
-      });
-
-      if (existing?.userModified) {
-        // Preserve the user-modified value; recompute autoValue for the
-        // "suggested" indicator.
-        if (existingDeriv) {
-          await tx.update(wordDerivatives)
-            .set({ value: existing.value, autoValue, userModified: true })
-            .where(eq(wordDerivatives.id, existingDeriv.id));
-        } else {
-          await tx.insert(wordDerivatives).values({
-            wordId,
-            derivativeTypeId: dtype.id,
-            value: existing.value,
-            autoValue,
-            userModified: true,
-          });
-        }
-        derivativeValues[dtype.identifier] = existing.value;
+    let autoValue: string | null = null;
+    let builderError: string | undefined;
+    if (type.builderId) {
+      const graph = config.builderGraphs.get(type.builderId);
+      if (!graph) {
+        builderError = 'Its builder no longer exists';
       } else {
-        if (existingDeriv) {
-          await tx.update(wordDerivatives)
-            .set({ value: autoValue, autoValue, userModified: false })
-            .where(eq(wordDerivatives.id, existingDeriv.id));
-        } else {
-          await tx.insert(wordDerivatives).values({
-            wordId,
-            derivativeTypeId: dtype.id,
-            value: autoValue,
-            autoValue,
-            userModified: false,
-          });
-        }
-        derivativeValues[dtype.identifier] = autoValue;
+        const result = executeBuilder(graph, context);
+        if (result.status === 'error') builderError = result.error ?? 'could not be evaluated';
+        else autoValue = result.value;
       }
     }
-  });
+
+    if (builderError !== undefined) {
+      if (current?.userModified) {
+        // The user's value is known even though the suggestion isn't.
+        issues.push({ derivativeTypeId: type.id, identifier: type.identifier, stage: 'builder', error: builderError });
+        derivativeValues[type.identifier] = current.value;
+        if (!current.applicable) write({ ...current, applicable: true });
+      } else {
+        holdBack(type, 'builder', builderError);
+      }
+      continue;
+    }
+
+    if (current?.userModified) {
+      // Keep the user's value; recompute autoValue for the "suggested" indicator.
+      write({ ...current, autoValue, applicable: true });
+      derivativeValues[type.identifier] = current.value;
+    } else {
+      write({ derivativeTypeId: type.id, value: autoValue, autoValue, userModified: false, applicable: true });
+      derivativeValues[type.identifier] = autoValue;
+    }
+  }
+
+  return { upserts, deletes, issues, rows: [...next.values()] };
+}
+
+/**
+ * One upsert for every derivative write. The caller holds the word locks, and the SQL
+ * still refuses to replace or remove a user-modified value with an automatic one:
+ * losing one of those is the failure this code exists to prevent.
+ */
+export async function applyDerivativeChanges(
+  tx: Transaction,
+  changes: Array<{ wordId: string; upserts: StoredDerivative[]; deletes: string[] }>,
+) {
+  const rows = changes.flatMap((change) => change.upserts.map((row) => ({ wordId: change.wordId, ...row })));
+  if (rows.length > 0) {
+    await tx.insert(wordDerivatives).values(rows).onConflictDoUpdate({
+      target: [wordDerivatives.wordId, wordDerivatives.derivativeTypeId],
+      set: {
+        value: sql`CASE WHEN ${wordDerivatives.userModified} AND NOT excluded.user_modified THEN ${wordDerivatives.value} ELSE excluded.value END`,
+        autoValue: sql`excluded.auto_value`,
+        userModified: sql`${wordDerivatives.userModified} OR excluded.user_modified`,
+        applicable: sql`excluded.applicable`,
+      },
+    });
+  }
+
+  const pairs = changes.flatMap((change) => change.deletes.map((typeId) => sql`(${change.wordId}::uuid, ${typeId}::uuid)`));
+  if (pairs.length > 0) {
+    await tx.delete(wordDerivatives).where(and(
+      eq(wordDerivatives.userModified, false),
+      sql`(${wordDerivatives.wordId}, ${wordDerivatives.derivativeTypeId}) IN (${sql.join(pairs, sql`, `)})`,
+    ));
+  }
+}
+
+export async function loadStoredDerivatives(
+  executor: DbExecutor,
+  wordIds: string[],
+): Promise<Map<string, Map<string, StoredDerivative>>> {
+  const result = new Map<string, Map<string, StoredDerivative>>(wordIds.map((id) => [id, new Map()]));
+  if (wordIds.length === 0) return result;
+  const rows = await executor.select({
+    wordId: wordDerivatives.wordId,
+    derivativeTypeId: wordDerivatives.derivativeTypeId,
+    value: wordDerivatives.value,
+    autoValue: wordDerivatives.autoValue,
+    userModified: wordDerivatives.userModified,
+    applicable: wordDerivatives.applicable,
+  })
+    .from(wordDerivatives)
+    .where(inArray(wordDerivatives.wordId, wordIds));
+  for (const { wordId, ...row } of rows) {
+    result.get(wordId)!.set(row.derivativeTypeId, row);
+  }
+  return result;
+}
+
+/**
+ * Brings one word's derivatives up to date inside the caller's transaction. The caller
+ * must hold the word's lock (`lockProjectWord`). Stored rows are read here, after that
+ * lock, and never taken from an earlier read: that gap is how overrides used to be lost.
+ */
+export async function generateDerivatives(
+  tx: Transaction,
+  projectId: string,
+  wordId: string,
+  attrValues: AttributeValues,
+): Promise<{ issues: DerivativeIssue[]; rows: StoredDerivative[] }> {
+  const config = await loadGenerationConfig(tx, projectId);
+  const stored = (await loadStoredDerivatives(tx, [wordId])).get(wordId)!;
+  const computed = computeWordDerivatives(config, attrValues, stored);
+  await applyDerivativeChanges(tx, [{ wordId, upserts: computed.upserts, deletes: computed.deletes }]);
+  return { issues: computed.issues, rows: computed.rows };
 }
 
 function topologicalSortDerivatives(
-  types: Array<{ id: string; [key: string]: any }>,
+  types: DerivativeType[],
   deps: Array<{ derivativeTypeId: string; dependsOnId: string }>,
 ) {
   const inDegree = new Map<string, number>();
@@ -417,7 +1053,7 @@ function topologicalSortDerivatives(
     if (degree === 0) queue.push(id);
   }
 
-  const sorted: typeof types = [];
+  const sorted: DerivativeType[] = [];
   while (queue.length > 0) {
     const id = queue.shift()!;
     sorted.push(typeMap.get(id)!);
@@ -429,129 +1065,36 @@ function topologicalSortDerivatives(
     }
   }
 
-  return sorted;
+  const placed = new Set(sorted.map((type) => type.id));
+  return { sorted, unordered: types.filter((type) => !placed.has(type.id)) };
 }
 
-export async function getWordAttributeValues(
-  wordId: string,
-  attributeMap?: Map<string, Attribute>,
-): Promise<Record<string, unknown>> {
-  const values = await db.select()
-    .from(wordAttributeValues)
-    .where(eq(wordAttributeValues.wordId, wordId));
+// ──────────────────────────────────────────────
+// Snapshots and versions
+// ──────────────────────────────────────────────
 
-  // Batch-load attributes if no pre-built map was provided
-  if (!attributeMap) {
-    const attrIds = [
-      ...new Set(values.map(v => v.attributeId)),
-    ];
-    if (attrIds.length > 0) {
-      const rows = await db.select().from(attributes)
-        .where(and(inArray(attributes.id, attrIds), isNull(attributes.deletedAt)));
-      attributeMap = new Map(rows.map(a => [a.id, a]));
-    } else {
-      attributeMap = new Map();
-    }
-  }
-
-  const attrs = new Map<string, unknown>();
-  for (const val of values) {
-    const attr = attributeMap.get(val.attributeId);
-    if (!attr) continue;
-
-    let value: unknown;
-    switch (attr.type) {
-      case 'string': value = val.stringValue; break;
-      case 'one_of': value = val.oneOfValue; break;
-      case 'integer': value = val.integerValue; break;
-      case 'boolean': value = val.booleanValue; break;
-      default: value = val.stringValue;
-    }
-    attrs.set(attr.identifier, value);
-  }
-
-  // Get relations
-  const relations = await db.select()
-    .from(wordRelations)
-    .where(eq(wordRelations.wordId, wordId));
-
-  // Batch-load relation attributes not already in the map
-  const missingRelAttrIds = [
-    ...new Set(relations.map(r => r.attributeId).filter(id => !attributeMap!.has(id))),
-  ];
-  if (missingRelAttrIds.length > 0) {
-    const rows = await db.select().from(attributes)
-      .where(and(inArray(attributes.id, missingRelAttrIds), isNull(attributes.deletedAt)));
-    for (const a of rows) {
-      attributeMap.set(a.id, a);
-    }
-  }
-
-  for (const rel of relations) {
-    const attr = attributeMap.get(rel.attributeId);
-    if (!attr) continue;
-
-    if (attr.type === 'single_relation') {
-      attrs.set(attr.identifier, rel.relatedWordId);
-    } else if (attr.type === 'multiple_relation') {
-      const existing = (attrs.get(attr.identifier) as string[]) || [];
-      existing.push(rel.relatedWordId);
-      attrs.set(attr.identifier, existing);
-    }
-  }
-
-  return Object.fromEntries(attrs);
-}
-
-export async function buildWordSnapshot(wordId: string) {
-  const word = await db.query.words.findFirst({ where: eq(words.id, wordId) });
-  const attrValues = await getWordAttributeValues(wordId);
-  const derivs = await db.select().from(wordDerivatives)
-    .where(eq(wordDerivatives.wordId, wordId));
-
+/** A word as history stores it. Includes kept inapplicable values, which restore needs. */
+export function composeWordSnapshot(word: Word, values: WordValues, derivatives: StoredDerivative[]) {
   return {
     ...word,
-    attributeValues: attrValues,
-    derivatives: derivs,
+    attributeValues: values.byIdentifier,
+    attributeValuesById: values.byId,
+    derivatives: [...derivatives].sort((a, b) => a.derivativeTypeId.localeCompare(b.derivativeTypeId)),
   };
 }
 
-/** Regenerate derivatives for every word in a project and record a
- * `cascade` version entry for each word that actually changed. Called
- * when a builder is edited, a derivative type is created/updated, or
- * applicability rules are linked/unlinked. User-modified derivatives
- * are preserved. */
-export async function regenerateProjectDerivatives(
+/** The last step of every word write: records the word as it now stands. */
+export async function recordWordVersion(
+  tx: Transaction,
   projectId: string,
+  wordId: string,
   userId: string,
+  changeType: ChangeType,
 ) {
-  const allWords = await db.select()
-    .from(words)
-    .where(and(eq(words.projectId, projectId), isNull(words.deletedAt)));
-
-  for (const word of allWords) {
-    const attrValues = await getWordAttributeValues(word.id);
-
-    // Preserve user-modified derivatives
-    const existingDerivs = await db.select()
-      .from(wordDerivatives)
-      .where(eq(wordDerivatives.wordId, word.id));
-    const derivMap = new Map(
-      existingDerivs.map(d => [d.derivativeTypeId, {
-        value: d.value,
-        userModified: d.userModified,
-      }]),
-    );
-
-    const beforeSnapshot = await buildWordSnapshot(word.id);
-
-    await generateDerivatives(projectId, word.id, attrValues, derivMap);
-
-    const afterSnapshot = await buildWordSnapshot(word.id);
-
-    // Only version if something actually changed
-    if (JSON.stringify(beforeSnapshot) !== JSON.stringify(afterSnapshot)) {
-      await createVersion('word', word.id, userId, { ...afterSnapshot }, 'cascade');
-    }
-  }
+  const [word] = await tx.select().from(words).where(eq(words.id, wordId));
+  const attrs = await loadProjectAttributes(projectId, tx);
+  const values = (await loadWordValues(tx, projectId, attrs, [wordId])).get(wordId)!;
+  const stored = (await loadStoredDerivatives(tx, [wordId])).get(wordId)!;
+  const snapshot = composeWordSnapshot(word, values, [...stored.values()]);
+  return createVersion('word', wordId, userId, snapshot, changeType, tx);
 }

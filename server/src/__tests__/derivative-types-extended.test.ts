@@ -466,7 +466,7 @@ describe('Derivative Types — Extended', () => {
   });
 
   // 10. Soft-delete derivative type (derivatives persist — no cascade regeneration on delete)
-  it('soft-delete derivative type (derivatives persist — no cascade regeneration on delete)', async () => {
+  it('soft-delete derivative type hides its derivatives from the word', async () => {
     const builder = await createBuilder('test-dt-delete-builder', '-del');
     cleanupBuilderIds.push(builder.id);
 
@@ -508,15 +508,14 @@ describe('Derivative Types — Extended', () => {
     });
     expect(deleteRes.statusCode).toBe(200);
 
-    // Re-fetch word — derivative data is preserved (soft-delete keeps existing data)
+    // Re-fetch word — the type is gone, so its derivative no longer shows (WRD-12)
     const wordRes2 = await inject(app, adminCookies, {
       method: 'GET',
       url: `${wordsBase()}/${word.id}`,
     });
     const wordData2 = wordRes2.json();
     const derivAfter = wordData2.derivatives?.find((d: any) => d.identifier === 'test_delete_dt');
-    expect(derivAfter).toBeDefined();
-    expect(derivAfter.value).toBe('deletara-del');
+    expect(derivAfter).toBeUndefined();
   });
 
   // 11. Version history
@@ -622,8 +621,15 @@ describe('Derivative Types — Extended', () => {
     });
     expect(deleteRes.statusCode).toBe(200);
 
-    // Re-fetch word and verify the derivative type is no longer in the list
-    // (the derivative type itself is soft-deleted, so it should be filtered out)
+    // The word no longer shows a derivative of the deleted type
+    const wordRes2 = await inject(app, adminCookies, {
+      method: 'GET',
+      url: `${wordsBase()}/${word.id}`,
+    });
+    const derivAfter = wordRes2.json().derivatives?.find((d: any) => d.identifier === 'test_cleanup_dt');
+    expect(derivAfter).toBeUndefined();
+
+    // The derivative type itself is soft-deleted, so it should be filtered out
     const dtListRes = await inject(app, adminCookies, {
       method: 'GET',
       url: dtBase(),

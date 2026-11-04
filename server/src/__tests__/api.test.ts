@@ -885,15 +885,12 @@ describe('Words', () => {
     createdWordId = body.id;
 
     // For a Verb, the Past Tense derivative should be auto-generated
-    if (body.derivatives && body.derivatives.length > 0) {
-      const pastTense = body.derivatives.find((d: any) => d.identifier === 'past_tense');
-      if (pastTense) {
-        // "koratha" ends in vowel 'a' => "koratharath"
-        expect(pastTense.value).toBe('koratharath');
-        expect(pastTense.userModified).toBe(false);
-        derivativeTypeId = pastTense.derivativeTypeId;
-      }
-    }
+    const pastTense = body.derivatives.find((d: any) => d.identifier === 'past_tense');
+    expect(pastTense).toBeDefined();
+    // "koratha" ends in vowel 'a' => "koratharath"
+    expect(pastTense.value).toBe('koratharath');
+    expect(pastTense.userModified).toBe(false);
+    derivativeTypeId = pastTense.derivativeTypeId;
   });
 
   it('POST .../words with missing required fields returns 400', async () => {

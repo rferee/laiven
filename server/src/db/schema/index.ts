@@ -247,11 +247,15 @@ export const words = pgTable('words', {
   id: uuid('id').primaryKey().defaultRandom(),
   projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+  // Bumped when attribute values are written. A client saving with an older value
+  // gets a conflict instead of silently reverting someone else's edit.
+  revision: integer('revision').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (table) => [
   index('words_project_deleted_idx').on(table.projectId, table.deletedAt),
+  index('words_project_live_created_idx').on(table.projectId, table.createdAt, table.id).where(sql`${table.deletedAt} IS NULL`),
 ]);
 
 export const wordAttributeValues = pgTable('word_attribute_values', {
@@ -277,6 +281,7 @@ export const wordRelations = pgTable('word_relations', {
   index('wr_word_id_idx').on(table.wordId),
   index('wr_related_word_id_idx').on(table.relatedWordId),
   index('wr_attribute_id_idx').on(table.attributeId),
+  unique('wr_word_attr_target_unique').on(table.wordId, table.attributeId, table.relatedWordId),
 ]);
 
 export const wordDerivatives = pgTable('word_derivatives', {
@@ -286,6 +291,10 @@ export const wordDerivatives = pgTable('word_derivatives', {
   value: text('value'),
   autoValue: text('auto_value'),
   userModified: boolean('user_modified').notNull().default(false),
+  // False only for a user-modified value whose word no longer passes the type's
+  // applicability rules. The value is kept, and reads hide it, so it comes back if
+  // the word becomes eligible again.
+  applicable: boolean('applicable').notNull().default(true),
 }, (table) => [
   index('wd_word_id_idx').on(table.wordId),
   index('wd_derivative_type_id_idx').on(table.derivativeTypeId),
@@ -302,5 +311,33 @@ export const versions = pgTable('versions', {
   changeType: changeTypeEnum('change_type').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
-  index('versions_entity_version_idx').on(table.entityType, table.entityId, table.versionNumber),
+  uniqueIndex('versions_entity_version_unique').on(table.entityType, table.entityId, table.versionNumber),
 ]);
+
+// ──────────────────────────────────────────────
+// Tables: Derivative regeneration
+// ──────────────────────────────────────────────
+
+// One row per project that has ever regenerated. A config change bumps
+// requestedGeneration in its own commit; a run works until completedGeneration
+// catches up, saving its position with every batch so it can resume after a restart.
+export const projectRegeneration = pgTable('project_regeneration', {
+  projectId: uuid('project_id').primaryKey().references(() => projects.id, { onDelete: 'cascade' }),
+  requestedGeneration: integer('requested_generation').notNull().default(0),
+  completedGeneration: integer('completed_generation').notNull().default(0),
+  // The generation cursorWordId and the counters below belong to.
+  runGeneration: integer('run_generation').notNull().default(0),
+  cursorWordId: uuid('cursor_word_id'),
+  requestedBy: uuid('requested_by').references(() => users.id, { onDelete: 'set null' }),
+  // Who may run. A lease rather than a lock on a connection: every batch checks it
+  // in its own transaction, and it expires by itself if the process dies.
+  leaseOwner: uuid('lease_owner'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  wordsProcessed: integer('words_processed').notNull().default(0),
+  wordsChanged: integer('words_changed').notNull().default(0),
+  // Derivative types left untouched on some word because a graph could not run.
+  issueCount: integer('issue_count').notNull().default(0),
+  lastIssue: text('last_issue'),
+  lastError: text('last_error'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});

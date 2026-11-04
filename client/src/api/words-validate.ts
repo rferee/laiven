@@ -12,11 +12,14 @@ export interface WordValidationError {
   required: boolean;
   touchedAttributes: string[];
   attributeId?: string;
+  /** The rule could not be evaluated, as opposed to the word failing it. */
+  errored?: boolean;
 }
 
 export interface WordValidationRuleResult {
   ruleId: string;
   ruleName: string;
+  status: 'pass' | 'fail' | 'error';
   pass: boolean;
   required: boolean;
   message?: string;

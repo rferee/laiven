@@ -1,442 +1,526 @@
-import type { FastifyInstance } from 'fastify';
-import { eq, and, isNull, desc, asc, sql } from 'drizzle-orm';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { z } from 'zod';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../db/connection.js';
-import {
-  words, wordAttributeValues, wordRelations, wordDerivatives,
-  attributes, derivativeTypes,
-} from '../../db/schema/index.js';
+import { derivativeTypes, versions, wordDerivatives, words } from '../../db/schema/index.js';
 import { requireProjectAccess } from '../../middleware/auth.js';
+import { ApiError, conflict, notFound } from '../../utils/errors.js';
+import { loadProjectEntity } from '../../utils/project-scope.js';
+import type { Transaction } from '../../utils/project-scope.js';
 import { interactiveRateLimit } from '../../utils/rate-limit.js';
-import { createVersion, getVersionHistory, getVersionById } from '../versioning/service.js';
-import { runWordValidation, generateDerivatives, getWordAttributeValues, buildWordSnapshot } from './service.js';
-import type { Attribute } from './service.js';
+import { isUuid, limitQuery, projectParams, uuid } from '../../utils/validation.js';
+import { DEFAULT_PAGE_SIZE, MAX_OFFSET, MAX_PAGE_SIZE, findWordPage } from '../search/query.js';
+import { getVersionById, getVersionHistoryPage } from '../versioning/service.js';
+import {
+  generateDerivatives, getInapplicableOverrides, getRegenerationStatus,
+  getWordDerivativesResponse, getWordRelationsResponse, loadEnrichedWords, loadProjectAttributes,
+  loadWordValues, lockProjectWord, lockUniqueValues, normalizeAttributeValues, normalizeText,
+  recordWordVersion, runWordValidation, saveAttributeValues,
+} from './service.js';
+import type { Attribute, ValidationResult } from './service.js';
+
+const wordParams = z.object({ projectId: uuid, id: uuid });
+const derivativeParams = wordParams.extend({ derivativeTypeId: uuid });
+const versionParams = wordParams.extend({ versionId: uuid });
+
+const listQuery = z.object({
+  limit: limitQuery(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
+  offset: z.string()
+    .regex(/^\d+$/, 'offset must be a non-negative integer')
+    .default('0')
+    .transform((value) => Math.min(Number(value), MAX_OFFSET)),
+  sort: z.string().min(1).optional(),
+  order: z.enum(['asc', 'desc']).optional(),
+});
+
+const historyQuery = z.object({
+  limit: limitQuery(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
+  cursor: z.string().regex(/^\d{1,9}$/, 'Invalid cursor').transform(Number).optional(),
+});
+
+const attributeValuesField = z.record(z.unknown(), {
+  required_error: 'attributeValues is required',
+  invalid_type_error: 'attributeValues must be an object',
+});
+
+const validateBody = z.object({
+  attributeValues: attributeValuesField.default({}),
+  excludeWordId: uuid.optional(),
+});
+const createBody = z.object({ attributeValues: attributeValuesField });
+const updateBody = z.object({
+  attributeValues: attributeValuesField,
+  /** The `revision` the edit started from. A newer stored revision is a 409. */
+  expectedRevision: z.number().int().nonnegative().optional(),
+});
+const derivativeBody = z.object({
+  value: z.string({
+    required_error: 'value is required',
+    invalid_type_error: 'value must be text',
+  }),
+});
+
+function sendValidationFailure(reply: FastifyReply, validation: ValidationResult, status = 400) {
+  return reply.status(status).send({
+    error: 'Validation failed',
+    code: 'VALIDATION_ERROR',
+    errors: validation.errors,
+    warnings: validation.warnings,
+  });
+}
+
+/** Shape of a word version's snapshot. Older ones have no attributeValuesById. */
+interface WordSnapshot {
+  attributeValues?: Record<string, unknown>;
+  attributeValuesById?: Record<string, unknown>;
+  derivatives?: Array<{ derivativeTypeId: string; value: string | null; userModified: boolean }>;
+}
+
+export interface DroppedValue {
+  /** Attribute identifier or id as the snapshot has it, or `derivative:<typeId>`. */
+  key: string;
+  reason: string;
+}
+
+/**
+ * The values to restore, in terms of today's attributes, and what can't be restored. A
+ * snapshot keyed by old identifiers is mapped through attribute history. Attributes
+ * created after the snapshot weren't part of that state, so they keep their current
+ * value instead of being blanked.
+ */
+async function resolveSnapshotValues(
+  tx: Transaction,
+  projectId: string,
+  attrs: Attribute[],
+  snapshot: WordSnapshot,
+  versionCreatedAt: Date,
+  current: Record<string, unknown>,
+): Promise<{ values: Record<string, unknown>; dropped: DroppedValue[] }> {
+  const values: Record<string, unknown> = {};
+  const dropped: DroppedValue[] = [];
+  const attrById = new Map(attrs.map((attr) => [attr.id, attr]));
+  const attrByIdentifier = new Map(attrs.map((attr) => [attr.identifier, attr]));
+  const restored = new Set<string>();
+
+  if (snapshot.attributeValuesById) {
+    for (const [attributeId, value] of Object.entries(snapshot.attributeValuesById)) {
+      const attr = attrById.get(attributeId);
+      if (attr) {
+        values[attr.identifier] = value;
+        restored.add(attr.id);
+      } else {
+        dropped.push({ key: attributeId, reason: 'The attribute no longer exists' });
+      }
+    }
+  } else {
+    const entries = Object.entries(snapshot.attributeValues ?? {});
+    const unmatched = entries.filter(([identifier]) => !attrByIdentifier.has(identifier)).map(([identifier]) => identifier);
+    const renamed = new Map<string, string>();
+    if (unmatched.length > 0) {
+      const history = await tx.selectDistinct({
+        entityId: versions.entityId,
+        identifier: sql<string>`${versions.snapshot}->>'identifier'`,
+      })
+        .from(versions)
+        .where(and(
+          eq(versions.entityType, 'attribute'),
+          sql`${versions.snapshot}->>'projectId' = ${projectId}`,
+          sql`${versions.snapshot}->>'identifier' IN (${sql.join(unmatched.map((key) => sql`${key}`), sql`, `)})`,
+        ));
+      for (const row of history) renamed.set(row.identifier, row.entityId);
+    }
+    for (const [identifier, value] of entries) {
+      const attr = attrByIdentifier.get(identifier) ?? attrById.get(renamed.get(identifier) ?? '');
+      if (attr) {
+        values[attr.identifier] = value;
+        restored.add(attr.id);
+      } else {
+        dropped.push({ key: identifier, reason: 'The attribute no longer exists' });
+      }
+    }
+  }
+
+  for (const attr of attrs) {
+    if (!restored.has(attr.id) && attr.createdAt > versionCreatedAt && current[attr.identifier] !== undefined) {
+      values[attr.identifier] = current[attr.identifier];
+    }
+  }
+
+  // A word that was since deleted can't be pointed at again. Losing that link is
+  // reported; refusing would make every older version unrestorable.
+  const relationAttrs = attrs.filter((attr) => (
+    (attr.type === 'single_relation' || attr.type === 'multiple_relation') && values[attr.identifier]
+  ));
+  const referenced = relationAttrs.flatMap((attr) => [values[attr.identifier]].flat()).filter(isUuid);
+  if (referenced.length > 0) {
+    const live = await tx.select({ id: words.id }).from(words).where(and(
+      eq(words.projectId, projectId),
+      isNull(words.deletedAt),
+      sql`${words.id} IN (${sql.join(referenced.map((id) => sql`${id}::uuid`), sql`, `)})`,
+    ));
+    const liveIds = new Set(live.map((row) => row.id));
+    for (const attr of relationAttrs) {
+      const raw = values[attr.identifier];
+      const targets = [raw].flat().filter(isUuid);
+      const remaining = targets.filter((id) => liveIds.has(id));
+      if (remaining.length < targets.length) {
+        dropped.push({ key: attr.identifier, reason: 'It refers to a word that no longer exists' });
+        values[attr.identifier] = Array.isArray(raw) ? remaining : remaining[0] ?? null;
+      }
+    }
+  }
+
+  return { values, dropped };
+}
 
 export async function wordRoutes(app: FastifyInstance) {
   const projectPrefix = '/api/v1/projects/:projectId';
 
+  // List words
   app.get(`${projectPrefix}/words`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
-    const { projectId } = request.params as { projectId: string };
-    const { offset: offsetStr, limit: limitStr, sort, order } = request.query as {
-      offset?: string; limit?: string; sort?: string; order?: string;
-    };
-    const limit = Math.min(Math.max(parseInt(limitStr || '50') || 50, 1), 100);
-    const offset = Math.min(Math.max(parseInt(offsetStr || '0') || 0, 0), 100000);
+    const { projectId } = projectParams.parse(request.params);
+    const { limit, offset, sort, order } = listQuery.parse(request.query);
 
-    const whereClause = and(eq(words.projectId, projectId), isNull(words.deletedAt));
-
-    const [results, totalRows] = await Promise.all([
-      db.select()
-        .from(words)
-        .where(whereClause)
-        .limit(limit)
-        .offset(offset)
-        .orderBy(order === 'asc' ? asc(words.createdAt) : desc(words.createdAt)),
-      db.select({ count: sql<number>`count(*)::int` })
-        .from(words)
-        .where(whereClause),
-    ]);
-
-    const total = Number(totalRows[0]?.count ?? 0);
-
-    // Shared attribute map avoids a per-word re-query inside
-    // getWordAttributeValues when enriching many words at once.
-    const projectAttrs = await db.select().from(attributes)
-      .where(and(eq(attributes.projectId, projectId), isNull(attributes.deletedAt)));
-    const attributeMap: Map<string, Attribute> = new Map(projectAttrs.map(a => [a.id, a]));
-
-    const enrichedItems = await Promise.all(results.map(async (word) => {
-      const attrValues = await getWordAttributeValues(word.id, attributeMap);
-      const derivatives = await getWordDerivativesResponse(word.id);
-      return { ...word, attributeValues: attrValues, derivatives };
-    }));
-
-    return {
-      items: enrichedItems,
-      total,
-    };
+    return findWordPage(projectId, {
+      limit,
+      offset,
+      sort: sort ? { field: sort, order: order ?? 'asc' } : { field: 'createdAt', order: order ?? 'desc' },
+    });
   });
 
-  // No DB writes — shares the code path with save-time validation so the
-  // client can preview errors without having to actually submit.
+  // Live validation — no DB writes, shared code path with save-time validation
   app.post(`${projectPrefix}/words/validate`, {
     schema: { tags: ['Words'] },
     config: { rateLimit: interactiveRateLimit },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
-    const { projectId } = request.params as { projectId: string };
-    const body = request.body as {
-      attributeValues: Record<string, unknown>;
-      excludeWordId?: string;
-    };
-    const result = await runWordValidation(
-      projectId,
-      body.attributeValues ?? {},
-      body.excludeWordId,
-    );
+    const { projectId } = projectParams.parse(request.params);
+    const body = validateBody.parse(request.body);
+    const { values: _values, ...result } = await runWordValidation(projectId, body.attributeValues, {
+      excludeWordId: body.excludeWordId,
+    });
     return result;
   });
 
+  // Progress of the project's derivative regeneration, for when a request stopped waiting for it
+  app.get(`${projectPrefix}/words/regeneration-status`, {
+    schema: { tags: ['Words'] },
+    preHandler: [await requireProjectAccess('viewer')],
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
+    return getRegenerationStatus(projectId);
+  });
+
+  // Create word
   app.post(`${projectPrefix}/words`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('editor')],
   }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
-    const body = request.body as {
-      attributeValues: Record<string, unknown>;
-    };
+    const { projectId } = projectParams.parse(request.params);
+    const body = createBody.parse(request.body);
 
-    const validation = await runWordValidation(projectId, body.attributeValues);
-    if (!validation.valid) {
-      return reply.status(400).send({
-        error: 'Validation failed',
-        errors: validation.errors,
-        warnings: validation.warnings,
-      });
-    }
+    const outcome = await db.transaction(async (tx) => {
+      const attrs = await loadProjectAttributes(projectId, tx);
+      await lockUniqueValues(tx, attrs, normalizeAttributeValues(attrs, body.attributeValues).values);
+      const validation = await runWordValidation(projectId, body.attributeValues, { executor: tx, attrs });
+      if (!validation.valid) return { validation };
 
-    const word = await db.transaction(async (tx) => {
-      const [created] = await tx.insert(words).values({
-        projectId,
-        createdBy: request.userId!,
-      }).returning();
+      const [word] = await tx.insert(words).values({ projectId, createdBy: request.userId! }).returning();
+      await saveAttributeValues(tx, word.id, attrs, validation.values);
+      const generated = await generateDerivatives(tx, projectId, word.id, validation.values);
+      await recordWordVersion(tx, projectId, word.id, request.userId!, 'created');
 
-      await saveAttributeValues(tx, created.id, projectId, body.attributeValues);
-
-      return created;
+      return {
+        validation,
+        word,
+        derivativeIssues: generated.issues,
+        derivatives: await getWordDerivativesResponse(tx, projectId, word.id),
+      };
     });
 
-    // Done outside the transaction because both are recoverable:
-    // derivatives can be regenerated, versions are audit data.
-    await generateDerivatives(projectId, word.id, body.attributeValues);
-
-    const snapshot = await buildWordSnapshot(word.id);
-    await createVersion('word', word.id, request.userId!, snapshot, 'created');
-
+    if (!outcome.word) return sendValidationFailure(reply, outcome.validation);
     return {
-      ...word,
-      attributeValues: body.attributeValues,
-      derivatives: await getWordDerivativesResponse(word.id),
-      validation: { warnings: validation.warnings },
+      ...outcome.word,
+      attributeValues: outcome.validation.values,
+      derivatives: outcome.derivatives,
+      derivativeIssues: outcome.derivativeIssues,
+      validation: { warnings: outcome.validation.warnings },
     };
   });
 
+  // Get word
   app.get(`${projectPrefix}/words/:id`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('viewer')],
-  }, async (request, reply) => {
-    const { id } = request.params as { id: string };
+  }, async (request) => {
+    const { projectId, id } = wordParams.parse(request.params);
+    const word = await loadProjectEntity(words, projectId, id, 'Word');
+    const attrs = await loadProjectAttributes(projectId);
 
-    const word = await db.query.words.findFirst({
-      where: and(eq(words.id, id), isNull(words.deletedAt)),
-    });
+    const [[enriched], relations, inapplicableOverrides] = await Promise.all([
+      loadEnrichedWords(db, projectId, attrs, [word]),
+      getWordRelationsResponse(db, projectId, id),
+      getInapplicableOverrides(db, projectId, id),
+    ]);
 
-    if (!word) {
-      return reply.status(404).send({ error: 'Word not found' });
-    }
-
-    const attrValues = await getWordAttributeValues(id);
-    const derivatives = await getWordDerivativesResponse(id);
-    const relations = await getWordRelationsResponse(id);
-
-    return {
-      ...word,
-      attributeValues: attrValues,
-      derivatives,
-      relations,
-    };
+    return { ...enriched, relations, inapplicableOverrides };
   });
 
+  // Update word
   app.put(`${projectPrefix}/words/:id`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('editor')],
   }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
-    const body = request.body as { attributeValues: Record<string, unknown> };
+    const { projectId, id } = wordParams.parse(request.params);
+    const body = updateBody.parse(request.body);
 
-    const word = await db.query.words.findFirst({
-      where: and(eq(words.id, id), isNull(words.deletedAt)),
-    });
+    const outcome = await db.transaction(async (tx) => {
+      const current = await lockProjectWord(tx, projectId, id);
+      if (body.expectedRevision !== undefined && body.expectedRevision !== current.revision) {
+        throw new ApiError(409, 'This word was changed by someone else. Reload it and apply your edit again.', 'WORD_CHANGED');
+      }
 
-    if (!word) {
-      return reply.status(404).send({ error: 'Word not found' });
-    }
-
-    // Exclude the current word from unique checks.
-    const validation = await runWordValidation(projectId, body.attributeValues, id);
-    if (!validation.valid) {
-      return reply.status(400).send({
-        error: 'Validation failed',
-        errors: validation.errors,
-        warnings: validation.warnings,
+      const attrs = await loadProjectAttributes(projectId, tx);
+      await lockUniqueValues(tx, attrs, normalizeAttributeValues(attrs, body.attributeValues).values);
+      const validation = await runWordValidation(projectId, body.attributeValues, {
+        excludeWordId: id,
+        executor: tx,
+        attrs,
       });
-    }
+      if (!validation.valid) return { validation };
 
-    // Capture existing derivative state inside the transaction so the
-    // snapshot is consistent with the re-inserted attributes/relations.
-    const derivMap = await db.transaction(async (tx) => {
-      await tx.delete(wordAttributeValues).where(eq(wordAttributeValues.wordId, id));
-      await tx.delete(wordRelations).where(eq(wordRelations.wordId, id));
-      await saveAttributeValues(tx, id, projectId, body.attributeValues);
+      await saveAttributeValues(tx, id, attrs, validation.values);
+      const word = await touchWord(tx, id, { attributesChanged: true });
+      const generated = await generateDerivatives(tx, projectId, id, validation.values);
+      await recordWordVersion(tx, projectId, id, request.userId!, 'updated');
 
-      await tx.update(words).set({ updatedAt: new Date() }).where(eq(words.id, id));
-
-      const existingDerivs = await tx.select().from(wordDerivatives)
-        .where(eq(wordDerivatives.wordId, id));
-      return new Map(existingDerivs.map(d => [d.derivativeTypeId, {
-        value: d.value,
-        userModified: d.userModified,
-      }]));
+      return {
+        validation,
+        word,
+        derivativeIssues: generated.issues,
+        derivatives: await getWordDerivativesResponse(tx, projectId, id),
+      };
     });
 
-    // Re-generate outside the transaction so user-modified overrides
-    // survive a regeneration failure without rolling back the attribute
-    // write.
-    await generateDerivatives(projectId, id, body.attributeValues, derivMap);
-
-    const snapshot = await buildWordSnapshot(id);
-    await createVersion('word', id, request.userId!, snapshot, 'updated');
-
+    if (!outcome.word) return sendValidationFailure(reply, outcome.validation);
     return {
-      ...word,
-      attributeValues: body.attributeValues,
-      derivatives: await getWordDerivativesResponse(id),
-      validation: { warnings: validation.warnings },
+      ...outcome.word,
+      attributeValues: outcome.validation.values,
+      derivatives: outcome.derivatives,
+      derivativeIssues: outcome.derivativeIssues,
+      validation: { warnings: outcome.validation.warnings },
     };
   });
 
+  // Delete word
   app.delete(`${projectPrefix}/words/:id`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('editor')],
-  }, async (request, reply) => {
-    const { id } = request.params as { id: string };
+  }, async (request) => {
+    const { projectId, id } = wordParams.parse(request.params);
 
-    const [word] = await db.update(words)
-      .set({ deletedAt: new Date() })
-      .where(and(eq(words.id, id), isNull(words.deletedAt)))
-      .returning();
-
-    if (!word) {
-      return reply.status(404).send({ error: 'Word not found' });
-    }
-
-    const snapshot = await buildWordSnapshot(id);
-    await createVersion('word', id, request.userId!, snapshot, 'deleted');
+    await db.transaction(async (tx) => {
+      await lockProjectWord(tx, projectId, id);
+      await tx.update(words).set({ deletedAt: new Date(), updatedAt: new Date() }).where(eq(words.id, id));
+      await recordWordVersion(tx, projectId, id, request.userId!, 'deleted');
+    });
 
     return { success: true };
   });
 
+  // Get word derivatives
   app.get(`${projectPrefix}/words/:id/derivatives`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('viewer')],
-  }, async (request, reply) => {
-    const { id } = request.params as { id: string };
-    return await getWordDerivativesResponse(id);
+  }, async (request) => {
+    const { projectId, id } = wordParams.parse(request.params);
+    await loadProjectEntity(words, projectId, id, 'Word');
+    return getWordDerivativesResponse(db, projectId, id);
   });
 
+  // Manually set derivative value. Dependent derivatives follow in the same transaction.
   app.patch(`${projectPrefix}/words/:id/derivatives/:derivativeTypeId`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('editor')],
-  }, async (request, reply) => {
-    const { id, derivativeTypeId } = request.params as { id: string; derivativeTypeId: string };
-    const { value } = request.body as { value: string };
+  }, async (request) => {
+    const { projectId, id, derivativeTypeId } = derivativeParams.parse(request.params);
+    const value = normalizeText(derivativeBody.parse(request.body).value);
 
-    const existing = await db.query.wordDerivatives.findFirst({
-      where: and(
-        eq(wordDerivatives.wordId, id),
-        eq(wordDerivatives.derivativeTypeId, derivativeTypeId),
-      ),
-    });
+    return db.transaction(async (tx) => {
+      await lockProjectWord(tx, projectId, id);
+      await loadProjectEntity(derivativeTypes, projectId, derivativeTypeId, 'Derivative type', { executor: tx });
 
-    if (existing) {
-      await db.update(wordDerivatives)
-        .set({ value, userModified: true })
-        .where(eq(wordDerivatives.id, existing.id));
-    } else {
-      await db.insert(wordDerivatives).values({
-        wordId: id,
-        derivativeTypeId,
+      await tx.insert(wordDerivatives)
+        .values({ wordId: id, derivativeTypeId, value, autoValue: null, userModified: true })
+        .onConflictDoUpdate({
+          target: [wordDerivatives.wordId, wordDerivatives.derivativeTypeId],
+          set: { value, userModified: true },
+        });
+
+      const generated = await regenerateWordInPlace(tx, projectId, id);
+      await touchWord(tx, id, { attributesChanged: false });
+      await recordWordVersion(tx, projectId, id, request.userId!, 'updated');
+
+      const row = generated.rows.find((candidate) => candidate.derivativeTypeId === derivativeTypeId);
+      return {
+        success: true,
         value,
-        autoValue: null,
         userModified: true,
-      });
-    }
-
-    const snapshot = await buildWordSnapshot(id);
-    await createVersion('word', id, request.userId!, snapshot, 'updated');
-
-    return { success: true, value, userModified: true };
+        // False when the word doesn't pass the type's rules: the value is kept but not shown.
+        applicable: row?.applicable ?? true,
+        derivativeIssues: generated.issues,
+      };
+    });
   });
 
+  // Reset derivative to auto. Dependent derivatives follow in the same transaction.
   app.delete(`${projectPrefix}/words/:id/derivatives/:derivativeTypeId/override`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('editor')],
-  }, async (request, reply) => {
-    const { id, derivativeTypeId } = request.params as { id: string; derivativeTypeId: string };
+  }, async (request) => {
+    const { projectId, id, derivativeTypeId } = derivativeParams.parse(request.params);
 
-    const existing = await db.query.wordDerivatives.findFirst({
-      where: and(
-        eq(wordDerivatives.wordId, id),
-        eq(wordDerivatives.derivativeTypeId, derivativeTypeId),
-      ),
+    return db.transaction(async (tx) => {
+      await lockProjectWord(tx, projectId, id);
+      await loadProjectEntity(derivativeTypes, projectId, derivativeTypeId, 'Derivative type', { executor: tx });
+
+      // The last automatic value stands in if generation can't produce a new one.
+      const [cleared] = await tx.update(wordDerivatives)
+        .set({ value: sql`${wordDerivatives.autoValue}`, userModified: false, applicable: true })
+        .where(and(eq(wordDerivatives.wordId, id), eq(wordDerivatives.derivativeTypeId, derivativeTypeId)))
+        .returning();
+      if (!cleared) throw notFound('Derivative not found');
+
+      const generated = await regenerateWordInPlace(tx, projectId, id);
+      await touchWord(tx, id, { attributesChanged: false });
+      await recordWordVersion(tx, projectId, id, request.userId!, 'updated');
+
+      const row = generated.rows.find((candidate) => candidate.derivativeTypeId === derivativeTypeId);
+      return {
+        success: true,
+        value: row?.value ?? null,
+        userModified: false,
+        derivativeIssues: generated.issues,
+      };
     });
-
-    if (!existing) {
-      return reply.status(404).send({ error: 'Derivative not found' });
-    }
-
-    await db.update(wordDerivatives)
-      .set({ value: existing.autoValue, userModified: false })
-      .where(eq(wordDerivatives.id, existing.id));
-
-    const snapshot = await buildWordSnapshot(id);
-    await createVersion('word', id, request.userId!, snapshot, 'updated');
-
-    return { success: true, value: existing.autoValue, userModified: false };
   });
 
+  // Version history. Readable for a deleted word, unlike the word itself.
   app.get(`${projectPrefix}/words/:id/versions`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
-    const { id } = request.params as { id: string };
-    const history = await getVersionHistory('word', id);
-    return { items: history };
+    const { projectId, id } = wordParams.parse(request.params);
+    const { limit, cursor } = historyQuery.parse(request.query);
+    await loadProjectEntity(words, projectId, id, 'Word', { includeDeleted: true });
+    return getVersionHistoryPage('word', id, { limit, beforeVersion: cursor });
   });
 
+  // Get specific version
   app.get(`${projectPrefix}/words/:id/versions/:versionId`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('viewer')],
-  }, async (request, reply) => {
-    const { versionId } = request.params as { versionId: string };
-    const version = await getVersionById(versionId);
-    if (!version) {
-      return reply.status(404).send({ error: 'Version not found' });
-    }
+  }, async (request) => {
+    const { projectId, id, versionId } = versionParams.parse(request.params);
+    await loadProjectEntity(words, projectId, id, 'Word', { includeDeleted: true });
+    const version = await getVersionById('word', id, versionId);
+    if (!version) throw notFound('Version not found');
     return version;
   });
 
+  // Restore to version
   app.post(`${projectPrefix}/words/:id/versions/:versionId/restore`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('editor')],
   }, async (request, reply) => {
-    const { projectId, id, versionId } = request.params as {
-      projectId: string; id: string; versionId: string;
-    };
+    const { projectId, id, versionId } = versionParams.parse(request.params);
 
-    const version = await getVersionById(versionId);
-    if (!version || version.entityId !== id) {
-      return reply.status(404).send({ error: 'Version not found' });
-    }
+    const outcome = await db.transaction(async (tx) => {
+      await lockProjectWord(tx, projectId, id);
 
-    const snapshot = version.snapshot as {
-      attributeValues?: Record<string, unknown>;
-      derivatives?: Array<{ derivativeTypeId: string; value: string | null; userModified: boolean }>;
-    };
+      const version = await getVersionById('word', id, versionId, tx);
+      if (!version) throw notFound('Version not found');
 
-    const derivMap = await db.transaction(async (tx) => {
-      await tx.delete(wordAttributeValues).where(eq(wordAttributeValues.wordId, id));
-      await tx.delete(wordRelations).where(eq(wordRelations.wordId, id));
-      await tx.delete(wordDerivatives).where(eq(wordDerivatives.wordId, id));
-
-      if (snapshot.attributeValues) {
-        await saveAttributeValues(tx, id, projectId, snapshot.attributeValues);
+      const snapshot = version.snapshot as WordSnapshot;
+      if (!snapshot.attributeValues && !snapshot.attributeValuesById) {
+        throw conflict('This version holds no attribute values to restore');
       }
 
-      const snapshotDerivs = Array.isArray(snapshot.derivatives) ? snapshot.derivatives : [];
+      const attrs = await loadProjectAttributes(projectId, tx);
+      const current = (await loadWordValues(tx, projectId, attrs, [id])).get(id)!;
+      const { values: restored, dropped } = await resolveSnapshotValues(
+        tx, projectId, attrs, snapshot, version.createdAt, current.byIdentifier,
+      );
 
-      const map = new Map<string, { value: string | null; userModified: boolean }>();
-      for (const d of snapshotDerivs) {
-        map.set(d.derivativeTypeId, { value: d.value, userModified: d.userModified });
+      // Today's rules apply to old values just as they do to a save.
+      await lockUniqueValues(tx, attrs, normalizeAttributeValues(attrs, restored).values);
+      const validation = await runWordValidation(projectId, restored, { excludeWordId: id, executor: tx, attrs });
+      if (!validation.valid) return { validation };
+
+      await saveAttributeValues(tx, id, attrs, validation.values);
+
+      // Overrides become what the version had. Generation then fills in everything else.
+      const liveTypes = await tx.select({ id: derivativeTypes.id }).from(derivativeTypes)
+        .where(and(eq(derivativeTypes.projectId, projectId), isNull(derivativeTypes.deletedAt)));
+      const liveTypeIds = new Set(liveTypes.map((type) => type.id));
+      await tx.update(wordDerivatives)
+        .set({ value: sql`${wordDerivatives.autoValue}`, userModified: false, applicable: true })
+        .where(and(eq(wordDerivatives.wordId, id), eq(wordDerivatives.userModified, true)));
+      for (const derivative of Array.isArray(snapshot.derivatives) ? snapshot.derivatives : []) {
+        if (!derivative.userModified) continue;
+        if (!liveTypeIds.has(derivative.derivativeTypeId)) {
+          dropped.push({ key: `derivative:${derivative.derivativeTypeId}`, reason: 'The derivative type no longer exists' });
+          continue;
+        }
+        await tx.insert(wordDerivatives)
+          .values({
+            wordId: id,
+            derivativeTypeId: derivative.derivativeTypeId,
+            value: derivative.value,
+            autoValue: null,
+            userModified: true,
+          })
+          .onConflictDoUpdate({
+            target: [wordDerivatives.wordId, wordDerivatives.derivativeTypeId],
+            set: { value: derivative.value, userModified: true },
+          });
       }
-      return map;
+
+      const generated = await generateDerivatives(tx, projectId, id, validation.values);
+      await touchWord(tx, id, { attributesChanged: true });
+      await recordWordVersion(tx, projectId, id, request.userId!, 'updated');
+
+      return { validation, dropped, restoredTo: version.versionNumber, derivativeIssues: generated.issues };
     });
 
-    if (snapshot.attributeValues) {
-      await generateDerivatives(projectId, id, snapshot.attributeValues, derivMap);
-    }
-
-    const newSnapshot = await buildWordSnapshot(id);
-    await createVersion('word', id, request.userId!, newSnapshot, 'updated');
-
-    return { success: true, restoredTo: version.versionNumber };
+    if (!outcome.dropped) return sendValidationFailure(reply, outcome.validation, 409);
+    return {
+      success: true,
+      restoredTo: outcome.restoredTo,
+      droppedValues: outcome.dropped,
+      derivativeIssues: outcome.derivativeIssues,
+      validation: { warnings: outcome.validation.warnings },
+    };
   });
 }
 
-/** Accepts either the top-level `db` or a transaction `tx` — both expose
- *  the same `select` / `insert` methods we need. */
-type DbExecutor = Pick<typeof db, 'select' | 'insert'>;
-
-async function saveAttributeValues(
-  executor: DbExecutor, wordId: string, projectId: string, attrValues: Record<string, unknown>,
-) {
-  const allAttrs = await executor.select()
-    .from(attributes)
-    .where(and(eq(attributes.projectId, projectId), isNull(attributes.deletedAt)));
-
-  for (const attr of allAttrs) {
-    const value = attrValues[attr.identifier];
-    if (value === undefined || value === null) continue;
-
-    if (attr.type === 'single_relation') {
-      await executor.insert(wordRelations).values({
-        wordId, attributeId: attr.id, relatedWordId: value as string,
-      });
-    } else if (attr.type === 'multiple_relation') {
-      const ids = value as string[];
-      for (const relId of ids) {
-        await executor.insert(wordRelations).values({
-          wordId, attributeId: attr.id, relatedWordId: relId,
-        });
-      }
-    } else {
-      const row: typeof wordAttributeValues.$inferInsert = { wordId, attributeId: attr.id };
-      switch (attr.type) {
-        case 'string': row.stringValue = String(value); break;
-        case 'one_of': row.oneOfValue = String(value); break;
-        case 'integer': row.integerValue = Number(value); break;
-        case 'boolean': row.booleanValue = Boolean(value); break;
-      }
-      await executor.insert(wordAttributeValues).values(row);
-    }
-  }
+async function touchWord(tx: Transaction, id: string, { attributesChanged }: { attributesChanged: boolean }) {
+  const [word] = await tx.update(words)
+    .set({
+      updatedAt: new Date(),
+      ...(attributesChanged ? { revision: sql`${words.revision} + 1` } : {}),
+    })
+    .where(eq(words.id, id))
+    .returning();
+  return word;
 }
 
-async function getWordDerivativesResponse(wordId: string) {
-  const derivs = await db.select({
-    derivativeTypeId: wordDerivatives.derivativeTypeId,
-    value: wordDerivatives.value,
-    autoValue: wordDerivatives.autoValue,
-    userModified: wordDerivatives.userModified,
-    typeName: derivativeTypes.name,
-    typeIdentifier: derivativeTypes.identifier,
-  })
-    .from(wordDerivatives)
-    .innerJoin(derivativeTypes, eq(wordDerivatives.derivativeTypeId, derivativeTypes.id))
-    .where(eq(wordDerivatives.wordId, wordId));
-
-  return derivs.map(d => ({
-    derivativeTypeId: d.derivativeTypeId,
-    name: d.typeName,
-    identifier: d.typeIdentifier,
-    value: d.value,
-    autoValue: d.autoValue,
-    userModified: d.userModified,
-    // camelCase alias the frontend expects
-    isUserModified: d.userModified,
-    suggestedValue: d.userModified && d.autoValue !== d.value ? d.autoValue : null,
-  }));
-}
-
-async function getWordRelationsResponse(wordId: string) {
-  const rels = await db.select({
-    attributeId: wordRelations.attributeId,
-    relatedWordId: wordRelations.relatedWordId,
-  })
-    .from(wordRelations)
-    .where(eq(wordRelations.wordId, wordId));
-
-  return rels;
+/** Recomputes a locked word's derivatives from its stored attribute values. */
+async function regenerateWordInPlace(tx: Transaction, projectId: string, id: string) {
+  const attrs = await loadProjectAttributes(projectId, tx);
+  const values = (await loadWordValues(tx, projectId, attrs, [id])).get(id)!;
+  return generateDerivatives(tx, projectId, id, values.byIdentifier);
 }

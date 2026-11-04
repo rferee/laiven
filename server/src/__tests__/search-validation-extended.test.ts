@@ -777,22 +777,42 @@ describe('Search — Extended', () => {
     expect(words).toEqual(sorted);
   });
 
-  // Note: sort uses string localeCompare, not numeric sort. Works for single-digit values only.
-  it('31. sort by syllable_count ascending', async () => {
+  it('31. sort by syllable_count ascending is numeric, with missing values last', async () => {
+    const created: string[] = [];
+    for (const [word, syllable_count] of [['sortnine', 9], ['sortten', 10], ['sorthundred', 100]] as const) {
+      const res = await inject(app, adminCookies, {
+        method: 'POST',
+        url: `/api/v1/projects/${projectId}/words`,
+        payload: { attributeValues: { word, translation: word, word_type: 'Noun', syllable_count } },
+      });
+      expect(res.statusCode).toBe(200);
+      created.push(res.json().id);
+    }
+    const noCount = await inject(app, adminCookies, {
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/words`,
+      payload: { attributeValues: { word: 'sortnone', translation: 'sortnone', word_type: 'Noun' } },
+    });
+    created.push(noCount.json().id);
+
     const res = await inject(app, adminCookies, {
       method: 'POST',
       url: searchUrl(),
       payload: {
         sort: { field: 'syllable_count', order: 'asc' },
+        limit: 100,
       },
     });
     expect(res.statusCode).toBe(200);
     const body = res.json();
-    const counts = body.items.map(
-      (i: any) => Number(i.attributeValues?.syllable_count ?? i.syllable_count),
-    );
-    for (let idx = 1; idx < counts.length; idx++) {
-      expect(counts[idx]).toBeGreaterThanOrEqual(counts[idx - 1]);
+    const counts = body.items.map((i: any) => i.attributeValues?.syllable_count ?? null);
+    const present = counts.filter((c: number | null) => c !== null);
+    expect(present).toEqual([...present].sort((a: number, b: number) => a - b));
+    expect(present).toEqual(expect.arrayContaining([9, 10, 100]));
+    expect(counts.slice(present.length).every((c: number | null) => c === null)).toBe(true);
+
+    for (const id of created) {
+      await inject(app, adminCookies, { method: 'DELETE', url: `/api/v1/projects/${projectId}/words/${id}` });
     }
   });
 
