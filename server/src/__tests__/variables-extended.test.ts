@@ -325,18 +325,16 @@ describe('Variables Extended', () => {
     expect(res.statusCode).toBe(400);
   });
 
-  // 15. Create variable with duplicate name — verify behavior
-  it('should handle creating a variable with a duplicate name', async () => {
+  // 15. Graphs refer to variables by name, so a name is unique within a project
+  it('should reject creating a variable with a duplicate name', async () => {
     const uniqueName = `VarTest-DupeName-${Date.now()}`;
     const { res: r1, body: b1 } = await createVariable({ name: uniqueName });
     expect(r1.statusCode).toBe(200);
 
-    const { res: r2, body: b2 } = await createVariable({ name: uniqueName });
-    // Duplicate variable names are allowed by design
-    expect(r2.statusCode).toBe(200);
+    const { res: r2 } = await createVariable({ name: uniqueName });
+    expect(r2.statusCode).toBe(409);
 
     await deleteVariable(b1.id);
-    await deleteVariable(b2.id);
   });
 
   // 16. Constant variable through the node engine: single value, not array
@@ -476,8 +474,8 @@ describe('Variables Extended', () => {
     await deleteVariable(created.id);
   });
 
-  // 19. Delete variable referenced in a rule graph — rule handles missing variable gracefully
-  it('should handle deleted variable gracefully in rule test (no crash)', async () => {
+  // 19. A variable a graph reads can't be deleted out from under it
+  it('should refuse to delete a variable while a rule graph reads it', async () => {
     // Create a variable
     const { body: variable } = await createVariable({
       name: 'VarTest-DeletedRef',
@@ -518,21 +516,25 @@ describe('Variables Extended', () => {
     });
     expect(testBefore.statusCode).toBe(200);
 
-    // Delete the variable
-    await deleteVariable(variable.id);
+    const refused = await inject(app, adminCookies, {
+      method: 'DELETE',
+      url: `/api/v1/projects/${projectId}/variables/${variable.id}`,
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().code).toBe('IN_USE');
+    expect(refused.json().details.map((detail: any) => detail.id)).toEqual([rule.id]);
 
-    // Test the rule again — should NOT crash (500), should return a result gracefully
+    // The rule still reads it
     const testAfter = await inject(app, adminCookies, {
       method: 'POST',
       url: `/api/v1/projects/${projectId}/rules/${rule.id}/test`,
       payload: { attributeValues: { word: 'xyz', translation: 'test', word_type: 'Noun' } },
     });
     expect(testAfter.statusCode).toBe(200);
-    const result = JSON.parse(testAfter.body);
-    // With the variable gone, variable_reference returns null, contains_one_of gets null items => false
-    expect(result.pass).toBe(false);
+    expect(JSON.parse(testAfter.body).pass).toBe(true);
 
-    // Cleanup
+    // Once the rule is gone the variable can go too
     await inject(app, adminCookies, { method: 'DELETE', url: `/api/v1/projects/${projectId}/rules/${rule.id}` });
+    await deleteVariable(variable.id);
   });
 });

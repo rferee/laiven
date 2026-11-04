@@ -349,8 +349,8 @@ describe('Attributes Extended', () => {
     const { res, body } = await createAttribute({ name: 'Über Spëcial Char!@#$', type: 'string' });
     expect(res.statusCode).toBe(200);
     expect(body.identifier).toBeDefined();
-    // Identifier should only contain safe characters
-    expect(body.identifier).toMatch(/^[a-z0-9_]+$/);
+    // Letters of any script stay, everything else collapses to an underscore
+    expect(body.identifier).toBe('über_spëcial_char');
     await deleteAttribute(body.id);
   });
 

@@ -1,0 +1,379 @@
+import type { FastifyRequest } from 'fastify';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { db } from '../../db/connection.js';
+import { attributes, builders, derivativeTypes, rules, variables } from '../../db/schema/index.js';
+import type { NodeGraph } from '../../db/schema/index.js';
+import { ApiError, badRequest } from '../../utils/errors.js';
+import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
+import { requiredString, uuid } from '../../utils/validation.js';
+import { validateGraph } from '../node-engine/index.js';
+import type { ExecutionContext, GraphIssue } from '../node-engine/types.js';
+import { createVersion } from '../versioning/service.js';
+import {
+  loadProjectAttributes, loadVariablesMap, normalizeAttributeValues, regenerateProjectDerivatives,
+} from '../words/service.js';
+import type { RegenerationStatus } from '../words/service.js';
+
+export const entityParams = z.object({ projectId: uuid, id: uuid });
+
+// ──────────────────────────────────────────────
+// Writing configuration
+// ──────────────────────────────────────────────
+
+/**
+ * Runs a project's configuration change as one transaction, one at a time per
+ * project. Checks that look at other rows (duplicate names, references, dependency
+ * cycles, the last admin) stay true until commit because every writer takes this lock.
+ */
+export function configTransaction<T>(projectId: string, work: (tx: Transaction) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`config:${projectId}`}, 0))`);
+    return work(tx);
+  });
+}
+
+/**
+ * The one rule for regeneration: call this after commit when a change can alter what
+ * derivative generation computes, and only then.
+ *
+ * Regenerates:
+ * - derivative type created or deleted, or its builder or dependencies changed
+ * - applicability link added or removed, or its `required` flag changed
+ * - builder graph changed while a derivative type uses the builder
+ * - rule graph or `enabled` changed, or rule deleted, while linked to a derivative type
+ * - variable items, kind or data type changed while a graph reads the variable
+ *
+ * Does not regenerate, because generation reads none of it: names, descriptions,
+ * display order, a derivative type's `required`, word rules (they run at word save
+ * only), and attribute changes. An attribute's type can change only while it holds no
+ * values, its identifier never changes, and a referenced one can't be deleted, so no
+ * stored value depends on those. Renaming a variable rewrites the graphs reading it,
+ * which leaves their results as they were.
+ *
+ * Runs through the per-project lease, so overlapping saves coalesce. The wait is
+ * bounded and the returned status says whether the run has finished. The change has
+ * already committed, so failing to request a run is reported and doesn't fail the save.
+ */
+export async function afterConfigChange(request: FastifyRequest, projectId: string): Promise<RegenerationStatus> {
+  try {
+    return await regenerateProjectDerivatives(projectId, request.userId!);
+  } catch (err) {
+    request.log.error({ err, projectId }, 'Could not request derivative regeneration');
+    return {
+      status: 'failed',
+      requestedGeneration: 0,
+      completedGeneration: 0,
+      wordsProcessed: 0,
+      wordsChanged: 0,
+      issueCount: 0,
+      lastIssue: null,
+      lastError: 'Regeneration could not be requested',
+    };
+  }
+}
+
+// ──────────────────────────────────────────────
+// Names, identifiers and enums
+// ──────────────────────────────────────────────
+
+/** A display name, in the form it is stored and compared in. */
+export function configName(label = 'Name') {
+  return requiredString(label).transform((value) => value.normalize('NFC'));
+}
+
+/** Words and graphs key values by identifier in plain objects. */
+const RESERVED_IDENTIFIERS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isReservedIdentifier(value: string): boolean {
+  return RESERVED_IDENTIFIERS.has(value);
+}
+
+/** Letters, marks and digits of any script, so non-Latin names keep their meaning. */
+export function slugify(name: string): string {
+  return name.normalize('NFC').toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+/** An identifier given explicitly. */
+export const machineIdentifier = requiredString('Identifier')
+  .transform((value) => value.normalize('NFC'))
+  .refine((value) => /^[\p{L}\p{M}\p{N}_-]+$/u.test(value), 'Identifier may only contain letters, digits, _ and -')
+  .refine((value) => !isReservedIdentifier(value), 'This identifier is reserved');
+
+/** The frontend sends hyphens (one-of), the database enums use underscores (one_of). */
+export function normalizedEnum<T extends string>(values: readonly T[], label: string) {
+  return z.string({ invalid_type_error: `${label} must be a string` }).transform((value, ctx): T => {
+    const normalized = value.replace(/-/g, '_') as T;
+    if (values.includes(normalized)) return normalized;
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid ${label}: ${value}` });
+    return z.NEVER;
+  });
+}
+
+/** The form API responses and version snapshots use. */
+export function toApiEnum(value: string): string {
+  return value.replace(/_/g, '-');
+}
+
+// ──────────────────────────────────────────────
+// Ordered lists
+// ──────────────────────────────────────────────
+
+export const reorderBody = z.object({ linkIds: z.array(uuid).max(1000) });
+export const displayOrder = z.number().int().min(0).max(2147483647);
+
+/** A reorder must name every current row exactly once, so positions can't collide. */
+export function assertSameIds(submitted: string[], current: string[], label: string) {
+  const unique = new Set(submitted);
+  if (unique.size !== submitted.length || unique.size !== current.length || current.some((id) => !unique.has(id))) {
+    throw badRequest(`${label} must list every current entry exactly once`);
+  }
+}
+
+export function nextDisplayOrder(rows: Array<{ displayOrder: number }>): number {
+  return rows.reduce((highest, row) => Math.max(highest, row.displayOrder), -1) + 1;
+}
+
+// ──────────────────────────────────────────────
+// Saving graphs
+// ──────────────────────────────────────────────
+
+export type GraphKind = 'rule' | 'builder';
+
+/** Saveable, but worth telling whoever is saving: drafts and unresolved references. */
+export interface GraphWarning {
+  code: string;
+  message: string;
+  nodeId?: string;
+}
+
+function invalidGraph(issues: GraphIssue[], code = 'INVALID_GRAPH', prefix = 'Graph is invalid') {
+  return new ApiError(400, `${prefix}: ${issues[0].message}`, code, issues.map((issue) => ({
+    path: issue.nodeId ? `graph.nodes.${issue.nodeId}` : issue.edgeId ? `graph.edges.${issue.edgeId}` : 'graph',
+    message: issue.message,
+    issue: issue.code,
+    ...(issue.nodeId ? { nodeId: issue.nodeId } : {}),
+    ...(issue.edgeId ? { edgeId: issue.edgeId } : {}),
+  })));
+}
+
+interface NodeRef {
+  id: string;
+  type: string;
+  data?: Record<string, unknown>;
+}
+
+const REFERENCE_NODES: Record<string, { key: string; label: string }> = {
+  attribute_input: { key: 'attributeIdentifier', label: 'attribute' },
+  variable_reference: { key: 'variableName', label: 'variable' },
+  derivative_input: { key: 'derivativeIdentifier', label: 'derivative' },
+};
+
+async function referenceWarnings(executor: DbExecutor, projectId: string, nodes: NodeRef[]): Promise<GraphWarning[]> {
+  const used = nodes.filter((node) => REFERENCE_NODES[node.type]);
+  if (used.length === 0) return [];
+
+  const liveNames = async (table: typeof attributes | typeof derivativeTypes | typeof variables, column: any) => {
+    const rows = await executor.select({ value: column }).from(table as any)
+      .where(and(eq(table.projectId, projectId), isNull(table.deletedAt)));
+    return new Set(rows.map((row) => row.value as string));
+  };
+  const known: Record<string, Set<string>> = {
+    attribute_input: await liveNames(attributes, attributes.identifier),
+    variable_reference: await liveNames(variables, variables.name),
+    derivative_input: await liveNames(derivativeTypes, derivativeTypes.identifier),
+  };
+
+  const warnings: GraphWarning[] = [];
+  for (const node of used) {
+    const { key, label } = REFERENCE_NODES[node.type];
+    const value = node.data?.[key];
+    if (typeof value !== 'string' || value === '') {
+      warnings.push({ code: 'unset_reference', message: `A node has no ${label} selected and reads nothing`, nodeId: node.id });
+    } else if (!known[node.type].has(value)) {
+      warnings.push({ code: 'unknown_reference', message: `No ${label} named "${value}" exists, so this node reads nothing`, nodeId: node.id });
+    }
+  }
+  return warnings;
+}
+
+/**
+ * The check every graph save goes through, before anything is written. An invalid
+ * graph is a 400 listing its issues. Warnings go back with the saved entity. Stored
+ * graphs are not re-checked: this applies when one is saved.
+ */
+export async function checkGraphForSave(
+  executor: DbExecutor,
+  projectId: string,
+  graph: unknown,
+  kind: GraphKind,
+): Promise<{ graph: NodeGraph; graphWarnings: GraphWarning[] }> {
+  const result = validateGraph(graph, { kind });
+  if (!result.valid) throw invalidGraph(result.errors);
+
+  const checked = graph as NodeGraph;
+  const references = await referenceWarnings(executor, projectId, checked.nodes as unknown as NodeRef[]);
+  return {
+    graph: checked,
+    graphWarnings: [
+      ...result.warnings.map(({ code, message, nodeId }) => ({ code, message, ...(nodeId ? { nodeId } : {}) })),
+      ...references,
+    ],
+  };
+}
+
+/**
+ * A required word rule runs on every word save, and one that can't be evaluated blocks
+ * them all. So only a graph that can give an answer may hold that position. Other rules
+ * may stay drafts.
+ */
+export function assertUsableAsRequiredWordRule(rule: { name: string; graph: unknown }) {
+  const result = validateGraph(rule.graph, { kind: 'rule' });
+  const missingTerminal = result.warnings.filter((issue) => issue.code === 'missing_terminal');
+  const issues = result.valid ? missingTerminal : result.errors;
+  if (issues.length > 0) {
+    throw invalidGraph(
+      issues,
+      'RULE_NOT_RUNNABLE',
+      `Rule "${rule.name}" can't be an enabled, required word rule, because it would block every word save`,
+    );
+  }
+}
+
+// ──────────────────────────────────────────────
+// Graph references
+// ──────────────────────────────────────────────
+
+export interface GraphReference {
+  nodeType: keyof typeof REFERENCE_NODES;
+  value: string;
+}
+
+export const attributeRef = (identifier: string): GraphReference => ({ nodeType: 'attribute_input', value: identifier });
+export const variableRef = (name: string): GraphReference => ({ nodeType: 'variable_reference', value: name });
+export const derivativeRef = (identifier: string): GraphReference => ({ nodeType: 'derivative_input', value: identifier });
+
+function containsReference(column: typeof rules.graph | typeof builders.graph, { nodeType, value }: GraphReference) {
+  const pattern = JSON.stringify([{ type: nodeType, data: { [REFERENCE_NODES[nodeType].key]: value } }]);
+  return sql`${column} -> 'nodes' @> ${pattern}::text::jsonb`;
+}
+
+export interface Reference {
+  kind: 'rule' | 'builder' | 'derivative_type';
+  id: string;
+  name: string;
+}
+
+/** Live rules and builders of the project whose graph reads this. Disabled rules count. */
+export async function findGraphReferences(
+  executor: DbExecutor,
+  projectId: string,
+  reference: GraphReference,
+): Promise<Reference[]> {
+  const [ruleRows, builderRows] = await Promise.all([
+    executor.select({ id: rules.id, name: rules.name }).from(rules).where(and(
+      eq(rules.projectId, projectId),
+      isNull(rules.deletedAt),
+      containsReference(rules.graph, reference),
+    )),
+    executor.select({ id: builders.id, name: builders.name }).from(builders).where(and(
+      eq(builders.projectId, projectId),
+      isNull(builders.deletedAt),
+      containsReference(builders.graph, reference),
+    )),
+  ]);
+  return [
+    ...ruleRows.map((row) => ({ kind: 'rule' as const, ...row })),
+    ...builderRows.map((row) => ({ kind: 'builder' as const, ...row })),
+  ];
+}
+
+const REFERENCE_LABELS: Record<Reference['kind'], string> = {
+  rule: 'rule',
+  builder: 'builder',
+  derivative_type: 'derivative type',
+};
+
+/** Deleting something still in use would make graphs quietly read null, so it is refused. */
+export function assertNotReferenced(label: string, references: Reference[]) {
+  if (references.length === 0) return;
+  const listed = references.slice(0, 5).map((ref) => `${REFERENCE_LABELS[ref.kind]} "${ref.name}"`).join(', ');
+  const more = references.length > 5 ? ` and ${references.length - 5} more` : '';
+  throw new ApiError(409, `${label} is still used by ${listed}${more}. Remove those references first.`, 'IN_USE',
+    references.map((ref) => ({ path: ref.kind, message: ref.name, kind: ref.kind, id: ref.id })));
+}
+
+/**
+ * Graphs refer to variables by name. A rename rewrites them in the same transaction
+ * and records a version of each, so references can't go stale. The result of each
+ * graph stays the same, so this needs no regeneration.
+ */
+export async function renameVariableReferences(
+  tx: Transaction,
+  projectId: string,
+  from: string,
+  to: string,
+  userId: string,
+) {
+  const reference = variableRef(from);
+  const key = REFERENCE_NODES.variable_reference.key;
+  const rewrite = (graph: NodeGraph): NodeGraph => ({
+    ...graph,
+    nodes: graph.nodes.map((node) => (node.type === reference.nodeType && node.data?.[key] === from
+      ? { ...node, data: { ...node.data, [key]: to } }
+      : node)),
+  });
+
+  const ruleRows = await tx.select().from(rules).where(and(
+    eq(rules.projectId, projectId), isNull(rules.deletedAt), containsReference(rules.graph, reference),
+  )).for('update');
+  for (const row of ruleRows) {
+    const [updated] = await tx.update(rules)
+      .set({ graph: rewrite(row.graph), updatedAt: new Date() })
+      .where(eq(rules.id, row.id))
+      .returning();
+    await createVersion('rule', row.id, userId, { ...updated }, 'updated', tx);
+  }
+
+  const builderRows = await tx.select().from(builders).where(and(
+    eq(builders.projectId, projectId), isNull(builders.deletedAt), containsReference(builders.graph, reference),
+  )).for('update');
+  for (const row of builderRows) {
+    const [updated] = await tx.update(builders)
+      .set({ graph: rewrite(row.graph), updatedAt: new Date() })
+      .where(eq(builders.id, row.id))
+      .returning();
+    await createVersion('builder', row.id, userId, { ...updated }, 'updated', tx);
+  }
+}
+
+// ──────────────────────────────────────────────
+// Test routes
+// ──────────────────────────────────────────────
+
+export const graphTestBody = z.object({
+  attributeValues: z.record(z.unknown()).default({}),
+  derivativeValues: z.record(z.string().nullable()).optional(),
+});
+
+/** Test runs see the same values a word save would, not what a text box happened to send. */
+export async function buildTestContext(
+  projectId: string,
+  input: z.infer<typeof graphTestBody>,
+): Promise<ExecutionContext> {
+  const attrs = await loadProjectAttributes(projectId);
+  const { values, errors } = normalizeAttributeValues(attrs, input.attributeValues);
+  if (errors.length > 0) {
+    throw new ApiError(400, errors[0].message ?? 'Invalid attribute value', 'VALIDATION_ERROR', errors.map((issue) => ({
+      path: `attributeValues.${issue.touchedAttributes[0]}`,
+      message: issue.message ?? 'Invalid value',
+    })));
+  }
+  return {
+    attributeValues: values,
+    derivativeValues: input.derivativeValues,
+    variables: await loadVariablesMap(projectId),
+  };
+}

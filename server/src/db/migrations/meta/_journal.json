@@ -29,6 +29,13 @@
       "when": 1793811085800,
       "tag": "0003_words_integrity",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1793813981243,
+      "tag": "0004_config_integrity",
+      "breakpoints": true
     }
   ]
 }

@@ -138,8 +138,7 @@ describe('Projects — Extended', () => {
     });
     await addProjectMember(app, adminCookies, selfRemoveProjectId, user.id, 'project_admin');
 
-    // NOTE: This allows zero-admin projects — consider adding a guard
-    // The user tries to remove themselves
+    // The user tries to remove themselves. The project's creator is still an admin.
     const removeRes = await inject(app, user.cookies, {
       method: 'DELETE',
       url: `/api/v1/projects/${selfRemoveProjectId}/members/${user.id}`,
@@ -154,6 +153,19 @@ describe('Projects — Extended', () => {
       url: `/api/v1/projects/${selfRemoveProjectId}`,
     });
     expect(accessRes.statusCode).toBe(403);
+
+    // The creator is now the last project admin and can be neither removed nor demoted
+    const removeLast = await inject(app, adminCookies, {
+      method: 'DELETE',
+      url: `/api/v1/projects/${selfRemoveProjectId}/members/${ctx.adminUserId}`,
+    });
+    expect(removeLast.statusCode).toBe(409);
+    const demoteLast = await inject(app, adminCookies, {
+      method: 'PATCH',
+      url: `/api/v1/projects/${selfRemoveProjectId}/members/${ctx.adminUserId}`,
+      payload: { role: 'viewer' },
+    });
+    expect(demoteLast.statusCode).toBe(409);
   });
 
   it('7. Access project as non-member returns 403', async () => {

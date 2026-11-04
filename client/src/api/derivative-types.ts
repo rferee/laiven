@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import type { RegenerationStatus } from '@/api/words';
 
 export interface DerivativeTypeDependency {
   derivativeTypeId: string;
@@ -24,12 +25,15 @@ export interface DerivativeType {
   name: string;
   identifier: string;
   required: boolean;
-  builderId?: string;
+  builderId?: string | null;
   builderName?: string;
+  displayOrder: number;
   applicabilityRules: ApplicabilityRuleLink[];
   dependencies: DerivativeTypeDependency[];
   createdAt: string;
   updatedAt: string;
+  /** Present when the save regenerated derivatives. May still be running. */
+  regeneration?: RegenerationStatus;
 }
 
 export interface CreateDerivativeTypeData {
@@ -40,10 +44,11 @@ export interface CreateDerivativeTypeData {
   dependencies?: string[];
 }
 
+/** The identifier is fixed at creation. `builderId: null` clears the builder. */
 export interface UpdateDerivativeTypeData {
   name?: string;
   required?: boolean;
-  builderId?: string;
+  builderId?: string | null;
   dependencies?: string[];
 }
 

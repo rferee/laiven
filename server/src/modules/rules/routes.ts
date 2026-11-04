@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { eq, and, isNull, asc, inArray } from 'drizzle-orm';
+import { z } from 'zod';
 import { db } from '../../db/connection.js';
 import {
   rules,
@@ -8,11 +9,33 @@ import {
   derivativeTypes,
 } from '../../db/schema/index.js';
 import { requireProjectAccess } from '../../middleware/auth.js';
-import { createVersion, getVersionHistory } from '../versioning/service.js';
+import { loadProjectEntity } from '../../utils/project-scope.js';
+import type { Transaction } from '../../utils/project-scope.js';
+import { projectParams } from '../../utils/validation.js';
+import {
+  afterConfigChange, assertUsableAsRequiredWordRule, buildTestContext, checkGraphForSave, configName,
+  configTransaction, entityParams, graphTestBody,
+} from '../config/service.js';
+import { loadFullDerivativeType } from '../derivatives/routes.js';
 import { executeRule } from '../node-engine/index.js';
-import { loadVariablesMap } from '../words/service.js';
-import type { ExecutionContext, NodeGraph } from '../node-engine/types.js';
-import { validateGraphSize } from '../../utils/graph-validator.js';
+import type { NodeGraph } from '../node-engine/types.js';
+import { createVersion, getVersionHistory } from '../versioning/service.js';
+
+const description = z.string({ invalid_type_error: 'Description must be a string' }).max(100_000, 'Description is too long');
+
+const createBody = z.object({
+  name: configName(),
+  description: description.nullish(),
+  enabled: z.boolean().optional(),
+  graph: z.unknown(),
+});
+
+const updateBody = z.object({
+  name: configName().optional(),
+  description: description.nullish(),
+  enabled: z.boolean().optional(),
+  graph: z.unknown(),
+});
 
 /** Collect usage info for a set of rules (word rule? which derivative
  * types reference it?). Bulk version used by list endpoint. */
@@ -67,6 +90,7 @@ async function buildUsageMap(projectId: string, ruleIds: string[]) {
     )
     .where(and(
       inArray(derivativeTypeRuleLinks.ruleId, ruleIds),
+      eq(derivativeTypes.projectId, projectId),
       isNull(derivativeTypes.deletedAt),
     ));
 
@@ -85,6 +109,18 @@ async function buildUsageMap(projectId: string, ruleIds: string[]) {
   return usage;
 }
 
+/** Live derivative types of the project this rule decides applicability for. */
+function linkedDerivativeTypes(tx: Transaction, projectId: string, ruleId: string) {
+  return tx.select({ id: derivativeTypes.id })
+    .from(derivativeTypeRuleLinks)
+    .innerJoin(derivativeTypes, eq(derivativeTypeRuleLinks.derivativeTypeId, derivativeTypes.id))
+    .where(and(
+      eq(derivativeTypeRuleLinks.ruleId, ruleId),
+      eq(derivativeTypes.projectId, projectId),
+      isNull(derivativeTypes.deletedAt),
+    ));
+}
+
 export async function ruleRoutes(app: FastifyInstance) {
   const projectPrefix = '/api/v1/projects/:projectId';
 
@@ -93,7 +129,7 @@ export async function ruleRoutes(app: FastifyInstance) {
     schema: { tags: ['Rules'] },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
-    const { projectId } = request.params as { projectId: string };
+    const { projectId } = projectParams.parse(request.params);
 
     const allRules = await db.select()
       .from(rules)
@@ -114,53 +150,33 @@ export async function ruleRoutes(app: FastifyInstance) {
   app.post(`${projectPrefix}/rules`, {
     schema: { tags: ['Rules'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
-    const body = request.body as {
-      name: string;
-      description?: string;
-      enabled?: boolean;
-      graph: NodeGraph;
-    };
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
+    const body = createBody.parse(request.body);
 
-    if (!body.name || !body.graph) {
-      return reply.status(400).send({ error: 'Name and graph are required' });
-    }
+    return configTransaction(projectId, async (tx) => {
+      const { graph, graphWarnings } = await checkGraphForSave(tx, projectId, body.graph, 'rule');
+      const [rule] = await tx.insert(rules).values({
+        projectId,
+        name: body.name,
+        description: body.description || null,
+        enabled: body.enabled ?? true,
+        graph,
+      }).returning();
 
-    const sizeCheck = validateGraphSize(body.graph);
-    if (!sizeCheck.ok) {
-      return reply.status(400).send({ error: sizeCheck.error });
-    }
+      await createVersion('rule', rule.id, request.userId!, { ...rule }, 'created', tx);
 
-    const [rule] = await db.insert(rules).values({
-      projectId,
-      name: body.name,
-      description: body.description || null,
-      enabled: body.enabled ?? true,
-      graph: body.graph,
-    }).returning();
-
-    await createVersion('rule', rule.id, request.userId!, { ...rule }, 'created');
-
-    return { ...rule, usage: { asWordRule: null, derivativeTypes: [] } };
+      return { ...rule, usage: { asWordRule: null, derivativeTypes: [] }, graphWarnings };
+    });
   });
 
   // Get rule (with usage)
   app.get(`${projectPrefix}/rules/:id`, {
     schema: { tags: ['Rules'] },
     preHandler: [await requireProjectAccess('viewer')],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
-    const { id } = request.params as { id: string };
-
-    const rule = await db.query.rules.findFirst({
-      where: and(eq(rules.id, id), eq(rules.projectId, projectId), isNull(rules.deletedAt)),
-    });
-
-    if (!rule) {
-      return reply.status(404).send({ error: 'Rule not found' });
-    }
-
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
+    const rule = await loadProjectEntity(rules, projectId, id, 'Rule');
     const usage = await buildUsageMap(projectId, [id]);
     return { ...rule, usage: usage.get(id) ?? { asWordRule: null, derivativeTypes: [] } };
   });
@@ -169,107 +185,99 @@ export async function ruleRoutes(app: FastifyInstance) {
   app.put(`${projectPrefix}/rules/:id`, {
     schema: { tags: ['Rules'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
-    const body = request.body as {
-      name?: string;
-      description?: string | null;
-      enabled?: boolean;
-      graph?: NodeGraph;
-    };
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
+    const body = updateBody.parse(request.body);
 
-    const existing = await db.query.rules.findFirst({
-      where: and(eq(rules.id, id), eq(rules.projectId, projectId), isNull(rules.deletedAt)),
+    const { result, affectsGeneration } = await configTransaction(projectId, async (tx) => {
+      const existing = await loadProjectEntity(rules, projectId, id, 'Rule', { executor: tx });
+      const graphSubmitted = body.graph !== undefined;
+      const checked = graphSubmitted ? await checkGraphForSave(tx, projectId, body.graph, 'rule') : undefined;
+
+      const nextEnabled = body.enabled ?? existing.enabled;
+      const enabledChanged = nextEnabled !== existing.enabled;
+      if (nextEnabled && (enabledChanged || graphSubmitted)) {
+        const [link] = await tx.select({ id: wordRuleLinks.id })
+          .from(wordRuleLinks)
+          .where(and(
+            eq(wordRuleLinks.projectId, projectId),
+            eq(wordRuleLinks.ruleId, id),
+            eq(wordRuleLinks.required, true),
+          ));
+        if (link) {
+          assertUsableAsRequiredWordRule({ name: body.name ?? existing.name, graph: checked?.graph ?? existing.graph });
+        }
+      }
+
+      const setValues: Partial<typeof rules.$inferInsert> = { updatedAt: new Date() };
+      if (body.name !== undefined) setValues.name = body.name;
+      if (body.description !== undefined) setValues.description = body.description;
+      if (body.enabled !== undefined) setValues.enabled = body.enabled;
+      if (checked) setValues.graph = checked.graph;
+
+      const [updated] = await tx.update(rules).set(setValues).where(eq(rules.id, id)).returning();
+      await createVersion('rule', id, request.userId!, { ...updated }, 'updated', tx);
+
+      return {
+        result: checked ? { ...updated, graphWarnings: checked.graphWarnings } : updated,
+        affectsGeneration: (graphSubmitted || enabledChanged)
+          && (await linkedDerivativeTypes(tx, projectId, id)).length > 0,
+      };
     });
 
-    if (!existing) {
-      return reply.status(404).send({ error: 'Rule not found' });
-    }
-
-    if (body.graph !== undefined) {
-      const sizeCheck = validateGraphSize(body.graph);
-      if (!sizeCheck.ok) {
-        return reply.status(400).send({ error: sizeCheck.error });
-      }
-    }
-
-    const setValues: Record<string, unknown> = { updatedAt: new Date() };
-    if (body.name !== undefined) setValues.name = body.name;
-    if (body.description !== undefined) setValues.description = body.description;
-    if (body.enabled !== undefined) setValues.enabled = body.enabled;
-    if (body.graph !== undefined) setValues.graph = body.graph;
-
-    const [updated] = await db.update(rules).set(setValues).where(eq(rules.id, id)).returning();
-
-    await createVersion('rule', id, request.userId!, { ...updated }, 'updated');
-
-    return updated;
+    if (!affectsGeneration) return result;
+    return { ...result, regeneration: await afterConfigChange(request, projectId) };
   });
 
-  // Delete rule (cascades to link tables via FK)
+  // Delete rule. Soft delete fires no FK cascade, so its links go in the same
+  // transaction, with a version on each derivative type that loses one.
   app.delete(`${projectPrefix}/rules/:id`, {
     schema: { tags: ['Rules'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
 
-    const [rule] = await db.update(rules)
-      .set({ deletedAt: new Date() })
-      .where(and(eq(rules.id, id), eq(rules.projectId, projectId), isNull(rules.deletedAt)))
-      .returning();
+    const { affectsGeneration } = await configTransaction(projectId, async (tx) => {
+      await loadProjectEntity(rules, projectId, id, 'Rule', { executor: tx });
+      const linkedTypes = await linkedDerivativeTypes(tx, projectId, id);
 
-    if (!rule) {
-      return reply.status(404).send({ error: 'Rule not found' });
-    }
+      await tx.delete(wordRuleLinks).where(eq(wordRuleLinks.ruleId, id));
+      await tx.delete(derivativeTypeRuleLinks).where(eq(derivativeTypeRuleLinks.ruleId, id));
+      const [deleted] = await tx.update(rules)
+        .set({ deletedAt: new Date() })
+        .where(eq(rules.id, id))
+        .returning();
+      await createVersion('rule', id, request.userId!, { ...deleted }, 'deleted', tx);
 
-    await createVersion('rule', id, request.userId!, { ...rule }, 'deleted');
+      for (const type of linkedTypes) {
+        const snapshot = await loadFullDerivativeType(tx, projectId, type.id);
+        if (snapshot) await createVersion('derivative_type', type.id, request.userId!, { ...snapshot }, 'updated', tx);
+      }
+      return { affectsGeneration: linkedTypes.length > 0 };
+    });
 
-    return { success: true };
+    if (!affectsGeneration) return { success: true };
+    return { success: true, regeneration: await afterConfigChange(request, projectId) };
   });
 
   // Test rule
   app.post(`${projectPrefix}/rules/:id/test`, {
     schema: { tags: ['Rules'] },
     preHandler: [await requireProjectAccess('viewer')],
-  }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
-    const { attributeValues } = request.body as { attributeValues: Record<string, unknown> };
-
-    const rule = await db.query.rules.findFirst({
-      where: and(eq(rules.id, id), eq(rules.projectId, projectId), isNull(rules.deletedAt)),
-    });
-
-    if (!rule) {
-      return reply.status(404).send({ error: 'Rule not found' });
-    }
-
-    const variablesMap = await loadVariablesMap(projectId);
-
-    const context: ExecutionContext = {
-      attributeValues,
-      variables: variablesMap,
-    };
-
-    const result = executeRule(rule.graph as NodeGraph, context);
-
-    return result;
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
+    const input = graphTestBody.parse(request.body ?? {});
+    const rule = await loadProjectEntity(rules, projectId, id, 'Rule');
+    return executeRule(rule.graph as NodeGraph, await buildTestContext(projectId, input));
   });
 
-  // Version history
+  // Version history. Also readable once the rule is deleted.
   app.get(`${projectPrefix}/rules/:id/versions`, {
     schema: { tags: ['Rules'] },
     preHandler: [await requireProjectAccess('viewer')],
-  }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
-
-    const rule = await db.query.rules.findFirst({
-      where: and(eq(rules.id, id), eq(rules.projectId, projectId), isNull(rules.deletedAt)),
-    });
-    if (!rule) {
-      return reply.status(404).send({ error: 'Rule not found' });
-    }
-
-    const history = await getVersionHistory('rule', id);
-    return { items: history };
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
+    await loadProjectEntity(rules, projectId, id, 'Rule', { includeDeleted: true });
+    return { items: await getVersionHistory('rule', id) };
   });
 }

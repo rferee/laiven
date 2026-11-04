@@ -1,4 +1,6 @@
 import apiClient from '@/api/client';
+import type { GraphWarning } from '@/api/rules';
+import type { RegenerationStatus } from '@/api/words';
 
 export interface BuilderNode {
   id: string;
@@ -27,6 +29,10 @@ export interface Builder {
   graph: BuilderGraph;
   createdAt: string;
   updatedAt: string;
+  /** Present when the save included a graph. */
+  graphWarnings?: GraphWarning[];
+  /** Present when the save regenerated derivatives. May still be running. */
+  regeneration?: RegenerationStatus;
 }
 
 export interface CreateBuilderData {
@@ -52,6 +58,11 @@ export interface BuilderTestTrace {
 }
 
 export interface BuilderTestResult {
+  /** 'error' means the value is unknown, as opposed to ok with no value. */
+  status: 'ok' | 'error';
+  value: string | null;
+  error?: string;
+  errorCode?: string;
   output: string;
   trace: BuilderTestTrace[];
 }

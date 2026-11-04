@@ -138,6 +138,8 @@ export const attributes = pgTable('attributes', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (table) => [
   index('attributes_project_deleted_idx').on(table.projectId, table.deletedAt),
+  // Word values and graphs are keyed by identifier.
+  uniqueIndex('attributes_project_identifier_unique').on(table.projectId, table.identifier).where(sql`${table.deletedAt} IS NULL`),
 ]);
 
 export const variables = pgTable('variables', {
@@ -151,6 +153,8 @@ export const variables = pgTable('variables', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (table) => [
   index('variables_project_deleted_idx').on(table.projectId, table.deletedAt),
+  // Graphs refer to variables by name.
+  uniqueIndex('variables_project_name_unique').on(table.projectId, table.name).where(sql`${table.deletedAt} IS NULL`),
 ]);
 
 export const variableItems = pgTable('variable_items', {
@@ -216,6 +220,8 @@ export const derivativeTypes = pgTable('derivative_types', {
 }, (table) => [
   index('derivative_types_project_deleted_idx').on(table.projectId, table.deletedAt),
   index('derivative_types_builder_id_idx').on(table.builderId),
+  // Graphs and word responses key derivative values by identifier.
+  uniqueIndex('derivative_types_project_identifier_unique').on(table.projectId, table.identifier).where(sql`${table.deletedAt} IS NULL`),
 ]);
 
 export const derivativeTypeDependencies = pgTable('derivative_type_dependencies', {

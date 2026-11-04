@@ -1,17 +1,92 @@
 import type { FastifyInstance } from 'fastify';
-import { eq, and, isNull, asc } from 'drizzle-orm';
+import { eq, and, isNull, asc, inArray } from 'drizzle-orm';
+import { z } from 'zod';
 import { db } from '../../db/connection.js';
 import { variables, variableItems } from '../../db/schema/index.js';
 import { requireProjectAccess } from '../../middleware/auth.js';
+import { badRequest, conflict } from '../../utils/errors.js';
+import { loadProjectEntity } from '../../utils/project-scope.js';
+import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
+import { projectParams } from '../../utils/validation.js';
+import {
+  afterConfigChange, assertNotReferenced, configName, configTransaction, entityParams, findGraphReferences,
+  normalizedEnum, renameVariableReferences, toApiEnum, variableRef,
+} from '../config/service.js';
 import { createVersion, getVersionHistory } from '../versioning/service.js';
 
-// Frontend sends hyphens (one-of), DB enum uses underscores (one_of)
-type VariableDataType = 'string' | 'one_of' | 'integer' | 'boolean';
-const validDataTypes: ReadonlySet<string> = new Set<VariableDataType>(['string', 'one_of', 'integer', 'boolean']);
+type Variable = typeof variables.$inferSelect;
+type VariableItem = typeof variableItems.$inferSelect;
 
-function normalizeDataType(dt: string): VariableDataType | null {
-  const normalized = dt.replace(/-/g, '_');
-  return validDataTypes.has(normalized) ? (normalized as VariableDataType) : null;
+const MAX_ITEMS = 10_000;
+const MAX_ITEM_LENGTH = 1000;
+
+const dataType = normalizedEnum(['string', 'one_of', 'integer', 'boolean'] as const, 'data type');
+const kind = z.enum(['constant', 'array'], { message: 'kind must be constant or array' });
+const variableName = configName().refine((value) => value !== '__proto__', 'This name is reserved');
+
+const items = z.array(z.object({
+  value: z.union([z.string(), z.number(), z.boolean()], { message: 'An item value must be text, a number or true/false' })
+    .transform(String)
+    .pipe(z.string().max(MAX_ITEM_LENGTH, `An item value must be at most ${MAX_ITEM_LENGTH} characters`)),
+}), { message: 'items must be a list' })
+  .max(MAX_ITEMS, `A variable can hold at most ${MAX_ITEMS} items`);
+
+const createBody = z.object({
+  name: variableName,
+  dataType: dataType.default('string'),
+  kind: kind.default('array'),
+  items: items.default([]),
+});
+
+const updateBody = z.object({
+  name: variableName.optional(),
+  dataType: dataType.optional(),
+  kind: kind.optional(),
+  items: items.optional(),
+});
+
+/** Items are stored as text and take their type when a graph reads them. */
+function assertItemsFit(variableKind: Variable['kind'], type: Variable['dataType'], values: string[]) {
+  if (variableKind === 'constant' && values.length > 1) {
+    throw badRequest('A constant variable holds at most one value');
+  }
+  for (const value of values) {
+    if (type === 'integer' && !(/^[+-]?\d+$/.test(value.trim()) && Number.isInteger(Number(value)))) {
+      throw badRequest(`"${value.slice(0, 40)}" is not a whole number`);
+    }
+    if (type === 'boolean' && value !== 'true' && value !== 'false') {
+      throw badRequest(`"${value.slice(0, 40)}" is not true or false`);
+    }
+  }
+}
+
+const toApi = (variable: Variable, itemRows: VariableItem[]) => ({
+  ...variable,
+  dataType: toApiEnum(variable.dataType),
+  items: itemRows,
+});
+
+function loadItems(executor: DbExecutor, variableId: string) {
+  return executor.select()
+    .from(variableItems)
+    .where(eq(variableItems.variableId, variableId))
+    .orderBy(asc(variableItems.displayOrder));
+}
+
+async function assertNameFree(tx: Transaction, projectId: string, name: string) {
+  const [taken] = await tx.select({ id: variables.id })
+    .from(variables)
+    .where(and(eq(variables.projectId, projectId), eq(variables.name, name), isNull(variables.deletedAt)));
+  if (taken) throw conflict('A variable with this name already exists');
+}
+
+async function insertItems(tx: Transaction, variableId: string, values: string[]) {
+  if (values.length === 0) return;
+  await tx.insert(variableItems).values(values.map((value, index) => ({
+    variableId,
+    value,
+    displayOrder: index,
+  })));
 }
 
 export async function variableRoutes(app: FastifyInstance) {
@@ -22,191 +97,140 @@ export async function variableRoutes(app: FastifyInstance) {
     schema: { tags: ['Variables'] },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
-    const { projectId } = request.params as { projectId: string };
+    const { projectId } = projectParams.parse(request.params);
 
     const vars = await db.select()
       .from(variables)
-      .where(and(eq(variables.projectId, projectId), isNull(variables.deletedAt)));
+      .where(and(eq(variables.projectId, projectId), isNull(variables.deletedAt)))
+      .orderBy(asc(variables.name), asc(variables.id));
+    if (vars.length === 0) return { items: [] };
 
-    // Include items for each variable
-    const varsWithItems = await Promise.all(vars.map(async (v) => {
-      const items = await db.select()
-        .from(variableItems)
-        .where(eq(variableItems.variableId, v.id))
-        .orderBy(asc(variableItems.displayOrder));
-      return { ...v, items };
-    }));
+    const allItems = await db.select()
+      .from(variableItems)
+      .where(inArray(variableItems.variableId, vars.map((variable) => variable.id)))
+      .orderBy(asc(variableItems.displayOrder));
+    const itemsByVariable = new Map<string, VariableItem[]>();
+    for (const item of allItems) {
+      itemsByVariable.set(item.variableId, [...(itemsByVariable.get(item.variableId) ?? []), item]);
+    }
 
-    return { items: varsWithItems };
+    return { items: vars.map((variable) => toApi(variable, itemsByVariable.get(variable.id) ?? [])) };
   });
 
   // Create variable
   app.post(`${projectPrefix}/variables`, {
     schema: { tags: ['Variables'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
-    const body = request.body as {
-      name: string; dataType?: string; kind?: 'constant' | 'array'; items?: Array<{ value: string }>;
-    };
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
+    const body = createBody.parse(request.body);
+    const values = body.items.map((item) => item.value);
+    assertItemsFit(body.kind, body.dataType, values);
 
-    if (!body.name) {
-      return reply.status(400).send({ error: 'Name is required' });
-    }
+    return configTransaction(projectId, async (tx) => {
+      await assertNameFree(tx, projectId, body.name);
+      const [variable] = await tx.insert(variables).values({
+        projectId,
+        name: body.name,
+        kind: body.kind,
+        dataType: body.dataType,
+      }).returning();
+      await insertItems(tx, variable.id, values);
 
-    const dataType = normalizeDataType(body.dataType || 'string');
-    if (!dataType) {
-      return reply.status(400).send({ error: `Invalid data type: ${body.dataType}` });
-    }
-
-    const [variable] = await db.insert(variables).values({
-      projectId,
-      name: body.name,
-      kind: body.kind || 'array',
-      dataType,
-    }).returning();
-
-    // Add items if provided
-    if (body.items && body.items.length > 0) {
-      await db.insert(variableItems).values(
-        body.items.map((item, i) => ({
-          variableId: variable.id,
-          value: item.value,
-          displayOrder: i,
-        }))
-      );
-    }
-
-    const items = await db.select()
-      .from(variableItems)
-      .where(eq(variableItems.variableId, variable.id))
-      .orderBy(asc(variableItems.displayOrder));
-
-    const result = { ...variable, items };
-    await createVersion('variable', variable.id, request.userId!, { ...result }, 'created');
-
-    return result;
+      const result = toApi(variable, await loadItems(tx, variable.id));
+      await createVersion('variable', variable.id, request.userId!, { ...result }, 'created', tx);
+      return result;
+    });
   });
 
   // Get variable with items
   app.get(`${projectPrefix}/variables/:id`, {
     schema: { tags: ['Variables'] },
     preHandler: [await requireProjectAccess('viewer')],
-  }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
-
-    const variable = await db.query.variables.findFirst({
-      where: and(eq(variables.id, id), eq(variables.projectId, projectId), isNull(variables.deletedAt)),
-    });
-
-    if (!variable) {
-      return reply.status(404).send({ error: 'Variable not found' });
-    }
-
-    const items = await db.select()
-      .from(variableItems)
-      .where(eq(variableItems.variableId, id))
-      .orderBy(asc(variableItems.displayOrder));
-
-    return { ...variable, items };
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
+    const variable = await loadProjectEntity(variables, projectId, id, 'Variable');
+    return toApi(variable, await loadItems(db, id));
   });
 
   // Update variable
   app.put(`${projectPrefix}/variables/:id`, {
     schema: { tags: ['Variables'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
-    const body = request.body as {
-      name?: string; dataType?: string; kind?: 'constant' | 'array'; items?: Array<{ value: string }>;
-    };
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
+    const body = updateBody.parse(request.body);
 
-    const existing = await db.query.variables.findFirst({
-      where: and(eq(variables.id, id), eq(variables.projectId, projectId), isNull(variables.deletedAt)),
+    const { result, affectsGeneration } = await configTransaction(projectId, async (tx) => {
+      const existing = await loadProjectEntity(variables, projectId, id, 'Variable', { executor: tx });
+      const currentValues = (await loadItems(tx, id)).map((item) => item.value);
+
+      const nextName = body.name ?? existing.name;
+      const nextKind = body.kind ?? existing.kind;
+      const nextType = body.dataType ?? existing.dataType;
+      const nextValues = body.items?.map((item) => item.value) ?? currentValues;
+      const valuesChanged = nextValues.length !== currentValues.length
+        || nextValues.some((value, index) => value !== currentValues[index]);
+      const contentChanged = valuesChanged || nextKind !== existing.kind || nextType !== existing.dataType;
+
+      if (contentChanged) assertItemsFit(nextKind, nextType, nextValues);
+
+      if (nextName !== existing.name) {
+        await assertNameFree(tx, projectId, nextName);
+        await renameVariableReferences(tx, projectId, existing.name, nextName, request.userId!);
+      }
+
+      const [updated] = await tx.update(variables)
+        .set({ name: nextName, kind: nextKind, dataType: nextType, updatedAt: new Date() })
+        .where(eq(variables.id, id))
+        .returning();
+
+      if (valuesChanged) {
+        await tx.delete(variableItems).where(eq(variableItems.variableId, id));
+        await insertItems(tx, id, nextValues);
+      }
+
+      const full = toApi(updated, await loadItems(tx, id));
+      await createVersion('variable', id, request.userId!, { ...full }, 'updated', tx);
+
+      return {
+        result: full,
+        affectsGeneration: contentChanged
+          && (await findGraphReferences(tx, projectId, variableRef(nextName))).length > 0,
+      };
     });
 
-    if (!existing) {
-      return reply.status(404).send({ error: 'Variable not found' });
-    }
-
-    // Partial<typeof variables.$inferInsert> would be ideal but Drizzle's .set()
-    // accepts Record<string, unknown> for dynamic field assignment.
-    const setValues: Record<string, unknown> = { updatedAt: new Date() };
-    if (body.name) setValues.name = body.name;
-    if (body.dataType) {
-      const normalized = normalizeDataType(body.dataType);
-      if (!normalized) {
-        return reply.status(400).send({ error: `Invalid data type: ${body.dataType}` });
-      }
-      setValues.dataType = normalized;
-    }
-    if (body.kind) setValues.kind = body.kind;
-
-    const [updated] = await db.update(variables).set(setValues).where(eq(variables.id, id)).returning();
-
-    // Replace items if provided
-    if (body.items !== undefined) {
-      await db.delete(variableItems).where(eq(variableItems.variableId, id));
-      if (body.items.length > 0) {
-        await db.insert(variableItems).values(
-          body.items.map((item, i) => ({
-            variableId: id,
-            value: item.value,
-            displayOrder: i,
-          }))
-        );
-      }
-    }
-
-    const items = await db.select()
-      .from(variableItems)
-      .where(eq(variableItems.variableId, id))
-      .orderBy(asc(variableItems.displayOrder));
-
-    const result = { ...updated, items };
-    await createVersion('variable', id, request.userId!, { ...result }, 'updated');
-
-    return result;
+    if (!affectsGeneration) return result;
+    return { ...result, regeneration: await afterConfigChange(request, projectId) };
   });
 
-  // Delete variable
+  // Delete variable. Refused while a graph reads it.
   app.delete(`${projectPrefix}/variables/:id`, {
     schema: { tags: ['Variables'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
 
-    const [variable] = await db.update(variables)
-      .set({ deletedAt: new Date() })
-      .where(and(eq(variables.id, id), eq(variables.projectId, projectId), isNull(variables.deletedAt)))
-      .returning();
+    await configTransaction(projectId, async (tx) => {
+      const variable = await loadProjectEntity(variables, projectId, id, 'Variable', { executor: tx });
+      assertNotReferenced(variable.name, await findGraphReferences(tx, projectId, variableRef(variable.name)));
 
-    if (!variable) {
-      return reply.status(404).send({ error: 'Variable not found' });
-    }
-
-    await createVersion('variable', id, request.userId!, { ...variable }, 'deleted');
-
+      const [deleted] = await tx.update(variables)
+        .set({ deletedAt: new Date() })
+        .where(eq(variables.id, id))
+        .returning();
+      await createVersion('variable', id, request.userId!, { ...toApi(deleted, await loadItems(tx, id)) }, 'deleted', tx);
+    });
     return { success: true };
   });
 
-  // Version history
+  // Version history. Also readable once the variable is deleted.
   app.get(`${projectPrefix}/variables/:id/versions`, {
     schema: { tags: ['Variables'] },
     preHandler: [await requireProjectAccess('viewer')],
-  }, async (request, reply) => {
-    const { projectId, id } = request.params as { projectId: string; id: string };
-
-    // Verify the variable belongs to this project
-    const variable = await db.query.variables.findFirst({
-      where: and(eq(variables.id, id), eq(variables.projectId, projectId), isNull(variables.deletedAt)),
-    });
-
-    if (!variable) {
-      return reply.status(404).send({ error: 'Variable not found' });
-    }
-
-    const history = await getVersionHistory('variable', id);
-    return { items: history };
+  }, async (request) => {
+    const { projectId, id } = entityParams.parse(request.params);
+    await loadProjectEntity(variables, projectId, id, 'Variable', { includeDeleted: true });
+    return { items: await getVersionHistory('variable', id) };
   });
 }

@@ -5,7 +5,9 @@ import { db } from '../../db/connection.js';
 import { projects, projectMembers, users } from '../../db/schema/index.js';
 import { requireAuth, requireInstanceAdmin, requireProjectAccess } from '../../middleware/auth.js';
 import { conflict, isUniqueViolation, notFound } from '../../utils/errors.js';
+import type { Transaction } from '../../utils/project-scope.js';
 import { escapeLike, limitQuery, projectParams, requiredString, uuid } from '../../utils/validation.js';
+import { configTransaction } from '../config/service.js';
 
 const projectRole = z.enum(['project_admin', 'editor', 'viewer'], {
   message: 'Invalid role. Must be: project_admin, editor, or viewer',
@@ -36,6 +38,21 @@ const memberCandidatesQuery = z.object({
     .max(255),
   limit: limitQuery(20, 50),
 });
+
+/** A project with no active project admin can only be recovered by an instance admin. */
+async function assertKeepsProjectAdmin(tx: Transaction, projectId: string, userId: string) {
+  const admins = await tx.select({ userId: projectMembers.userId })
+    .from(projectMembers)
+    .innerJoin(users, eq(projectMembers.userId, users.id))
+    .where(and(
+      eq(projectMembers.projectId, projectId),
+      eq(projectMembers.role, 'project_admin'),
+      isNull(users.deletedAt),
+    ));
+  if (admins.length === 1 && admins[0].userId === userId) {
+    throw conflict('A project needs at least one project admin. Make someone else an admin first.');
+  }
+}
 
 export async function projectRoutes(app: FastifyInstance) {
   // List projects accessible to current user
@@ -243,19 +260,23 @@ export async function projectRoutes(app: FastifyInstance) {
     const { projectId, userId } = memberParams.parse(request.params);
     const { role } = updateMemberBody.parse(request.body);
 
-    const [updated] = await db.update(projectMembers)
-      .set({ role })
-      .where(and(
-        eq(projectMembers.projectId, projectId),
-        eq(projectMembers.userId, userId),
-      ))
-      .returning();
+    return configTransaction(projectId, async (tx) => {
+      if (role !== 'project_admin') await assertKeepsProjectAdmin(tx, projectId, userId);
 
-    if (!updated) {
-      throw notFound('Member not found');
-    }
+      const [updated] = await tx.update(projectMembers)
+        .set({ role })
+        .where(and(
+          eq(projectMembers.projectId, projectId),
+          eq(projectMembers.userId, userId),
+        ))
+        .returning();
 
-    return updated;
+      if (!updated) {
+        throw notFound('Member not found');
+      }
+
+      return updated;
+    });
   });
 
   // Remove member
@@ -265,16 +286,20 @@ export async function projectRoutes(app: FastifyInstance) {
   }, async (request) => {
     const { projectId, userId } = memberParams.parse(request.params);
 
-    const [deleted] = await db.delete(projectMembers)
-      .where(and(
-        eq(projectMembers.projectId, projectId),
-        eq(projectMembers.userId, userId),
-      ))
-      .returning();
+    await configTransaction(projectId, async (tx) => {
+      await assertKeepsProjectAdmin(tx, projectId, userId);
 
-    if (!deleted) {
-      throw notFound('Member not found');
-    }
+      const [deleted] = await tx.delete(projectMembers)
+        .where(and(
+          eq(projectMembers.projectId, projectId),
+          eq(projectMembers.userId, userId),
+        ))
+        .returning();
+
+      if (!deleted) {
+        throw notFound('Member not found');
+      }
+    });
 
     return { success: true };
   });

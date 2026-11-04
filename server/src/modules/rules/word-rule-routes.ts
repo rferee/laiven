@@ -1,8 +1,40 @@
 import type { FastifyInstance } from 'fastify';
 import { eq, and, isNull, asc } from 'drizzle-orm';
+import { z } from 'zod';
 import { db } from '../../db/connection.js';
 import { wordRuleLinks, rules } from '../../db/schema/index.js';
 import { requireProjectAccess } from '../../middleware/auth.js';
+import { badRequest, conflict, notFound } from '../../utils/errors.js';
+import { loadProjectEntity } from '../../utils/project-scope.js';
+import type { Transaction } from '../../utils/project-scope.js';
+import { projectParams, uuid } from '../../utils/validation.js';
+import {
+  assertSameIds, assertUsableAsRequiredWordRule, configTransaction, displayOrder, nextDisplayOrder, reorderBody,
+} from '../config/service.js';
+import { createVersion } from '../versioning/service.js';
+
+const linkParams = z.object({ projectId: uuid, linkId: uuid });
+const createBody = z.object({
+  ruleId: uuid,
+  required: z.boolean().optional(),
+  displayOrder: displayOrder.optional(),
+});
+const updateBody = z.object({
+  required: z.boolean().optional(),
+  displayOrder: displayOrder.optional(),
+});
+
+/** A word rule link has no history of its own, so it is recorded on the rule. */
+async function recordLinkChange(
+  tx: Transaction,
+  projectId: string,
+  ruleId: string,
+  userId: string,
+  wordRule: { required: boolean; displayOrder: number } | null,
+) {
+  const rule = await loadProjectEntity(rules, projectId, ruleId, 'Rule', { executor: tx, includeDeleted: true });
+  await createVersion('rule', ruleId, userId, { ...rule, wordRule }, 'updated', tx);
+}
 
 export async function wordRuleLinkRoutes(app: FastifyInstance) {
   const projectPrefix = '/api/v1/projects/:projectId';
@@ -13,7 +45,7 @@ export async function wordRuleLinkRoutes(app: FastifyInstance) {
     schema: { tags: ['Word Rules'] },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
-    const { projectId } = request.params as { projectId: string };
+    const { projectId } = projectParams.parse(request.params);
 
     const items = await db
       .select({
@@ -41,107 +73,88 @@ export async function wordRuleLinkRoutes(app: FastifyInstance) {
   app.post(`${projectPrefix}/word-rules`, {
     schema: { tags: ['Word Rules'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
-    const body = request.body as {
-      ruleId: string;
-      required?: boolean;
-      displayOrder?: number;
-    };
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
+    const body = createBody.parse(request.body);
+    const required = body.required ?? true;
 
-    if (!body.ruleId) {
-      return reply.status(400).send({ error: 'ruleId is required' });
-    }
+    return configTransaction(projectId, async (tx) => {
+      const rule = await loadProjectEntity(rules, projectId, body.ruleId, 'Rule', { executor: tx });
+      if (required && rule.enabled) assertUsableAsRequiredWordRule(rule);
 
-    // Verify the rule exists and belongs to this project
-    const rule = await db.query.rules.findFirst({
-      where: and(
-        eq(rules.id, body.ruleId),
-        eq(rules.projectId, projectId),
-        isNull(rules.deletedAt),
-      ),
+      const links = await tx.select().from(wordRuleLinks).where(eq(wordRuleLinks.projectId, projectId));
+      if (links.some((link) => link.ruleId === body.ruleId)) {
+        throw conflict('This rule is already linked as a word rule');
+      }
+
+      const [link] = await tx.insert(wordRuleLinks).values({
+        projectId,
+        ruleId: body.ruleId,
+        required,
+        displayOrder: body.displayOrder ?? nextDisplayOrder(links),
+      }).returning();
+
+      await recordLinkChange(tx, projectId, body.ruleId, request.userId!, {
+        required: link.required,
+        displayOrder: link.displayOrder,
+      });
+      return link;
     });
-    if (!rule) {
-      return reply.status(404).send({ error: 'Rule not found in this project' });
-    }
-
-    // Reject duplicate links
-    const existing = await db.query.wordRuleLinks.findFirst({
-      where: and(
-        eq(wordRuleLinks.projectId, projectId),
-        eq(wordRuleLinks.ruleId, body.ruleId),
-      ),
-    });
-    if (existing) {
-      return reply.status(409).send({ error: 'This rule is already linked as a word rule' });
-    }
-
-    // Pick displayOrder — append to the end unless explicitly provided
-    let displayOrder = body.displayOrder;
-    if (displayOrder === undefined) {
-      const all = await db.select({ displayOrder: wordRuleLinks.displayOrder })
-        .from(wordRuleLinks)
-        .where(eq(wordRuleLinks.projectId, projectId));
-      displayOrder = all.length > 0 ? Math.max(...all.map(a => a.displayOrder)) + 1 : 0;
-    }
-
-    const [link] = await db.insert(wordRuleLinks).values({
-      projectId,
-      ruleId: body.ruleId,
-      required: body.required ?? true,
-      displayOrder,
-    }).returning();
-
-    return link;
   });
 
   // Update a word rule link (required flag and/or displayOrder).
   app.patch(`${projectPrefix}/word-rules/:linkId`, {
     schema: { tags: ['Word Rules'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId, linkId } = request.params as { projectId: string; linkId: string };
-    const body = request.body as { required?: boolean; displayOrder?: number };
+  }, async (request) => {
+    const { projectId, linkId } = linkParams.parse(request.params);
+    const body = updateBody.parse(request.body);
 
-    const setValues: Record<string, unknown> = {};
-    if (body.required !== undefined) setValues.required = body.required;
-    if (body.displayOrder !== undefined) setValues.displayOrder = body.displayOrder;
-
-    if (Object.keys(setValues).length === 0) {
-      return reply.status(400).send({ error: 'No fields to update' });
+    if (body.required === undefined && body.displayOrder === undefined) {
+      throw badRequest('No fields to update');
     }
 
-    const [updated] = await db.update(wordRuleLinks)
-      .set(setValues)
-      .where(and(eq(wordRuleLinks.id, linkId), eq(wordRuleLinks.projectId, projectId)))
-      .returning();
+    return configTransaction(projectId, async (tx) => {
+      const [existing] = await tx.select().from(wordRuleLinks)
+        .where(and(eq(wordRuleLinks.id, linkId), eq(wordRuleLinks.projectId, projectId)));
+      if (!existing) throw notFound('Word rule link not found');
 
-    if (!updated) {
-      return reply.status(404).send({ error: 'Word rule link not found' });
-    }
+      const requiredChanged = body.required !== undefined && body.required !== existing.required;
+      if (requiredChanged && body.required) {
+        const rule = await loadProjectEntity(rules, projectId, existing.ruleId, 'Rule', { executor: tx });
+        if (rule.enabled) assertUsableAsRequiredWordRule(rule);
+      }
 
-    return updated;
+      const [updated] = await tx.update(wordRuleLinks)
+        .set({ required: body.required, displayOrder: body.displayOrder })
+        .where(eq(wordRuleLinks.id, linkId))
+        .returning();
+
+      if (requiredChanged) {
+        await recordLinkChange(tx, projectId, existing.ruleId, request.userId!, {
+          required: updated.required,
+          displayOrder: updated.displayOrder,
+        });
+      }
+      return updated;
+    });
   });
 
   // Reorder all word rules at once — body is an ordered array of linkIds.
   app.put(`${projectPrefix}/word-rules/order`, {
     schema: { tags: ['Word Rules'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId } = request.params as { projectId: string };
-    const { linkIds } = request.body as { linkIds: string[] };
-    if (!Array.isArray(linkIds)) {
-      return reply.status(400).send({ error: 'linkIds must be an array' });
-    }
+  }, async (request) => {
+    const { projectId } = projectParams.parse(request.params);
+    const { linkIds } = reorderBody.parse(request.body);
 
-    await db.transaction(async (tx) => {
-      for (let i = 0; i < linkIds.length; i++) {
-        await tx.update(wordRuleLinks)
-          .set({ displayOrder: i })
-          .where(and(
-            eq(wordRuleLinks.id, linkIds[i]),
-            eq(wordRuleLinks.projectId, projectId),
-          ));
+    await configTransaction(projectId, async (tx) => {
+      const current = await tx.select({ id: wordRuleLinks.id })
+        .from(wordRuleLinks)
+        .where(eq(wordRuleLinks.projectId, projectId));
+      assertSameIds(linkIds, current.map((link) => link.id), 'linkIds');
+      for (const [index, id] of linkIds.entries()) {
+        await tx.update(wordRuleLinks).set({ displayOrder: index }).where(eq(wordRuleLinks.id, id));
       }
     });
 
@@ -152,16 +165,16 @@ export async function wordRuleLinkRoutes(app: FastifyInstance) {
   app.delete(`${projectPrefix}/word-rules/:linkId`, {
     schema: { tags: ['Word Rules'] },
     preHandler: [await requireProjectAccess('project_admin')],
-  }, async (request, reply) => {
-    const { projectId, linkId } = request.params as { projectId: string; linkId: string };
+  }, async (request) => {
+    const { projectId, linkId } = linkParams.parse(request.params);
 
-    const [deleted] = await db.delete(wordRuleLinks)
-      .where(and(eq(wordRuleLinks.id, linkId), eq(wordRuleLinks.projectId, projectId)))
-      .returning();
-
-    if (!deleted) {
-      return reply.status(404).send({ error: 'Word rule link not found' });
-    }
+    await configTransaction(projectId, async (tx) => {
+      const [deleted] = await tx.delete(wordRuleLinks)
+        .where(and(eq(wordRuleLinks.id, linkId), eq(wordRuleLinks.projectId, projectId)))
+        .returning();
+      if (!deleted) throw notFound('Word rule link not found');
+      await recordLinkChange(tx, projectId, deleted.ruleId, request.userId!, null);
+    });
 
     return { success: true };
   });

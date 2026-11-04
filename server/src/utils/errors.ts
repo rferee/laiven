@@ -9,7 +9,13 @@ import { ZodError } from 'zod';
 export interface ApiErrorBody {
   error: string;
   code: string;
-  details?: Array<{ path: string; message: string }>;
+  details?: ApiErrorDetail[];
+}
+
+export interface ApiErrorDetail {
+  path: string;
+  message: string;
+  [key: string]: unknown;
 }
 
 const CODE_BY_STATUS: Record<number, string> = {
@@ -27,6 +33,7 @@ export class ApiError extends Error {
     readonly statusCode: number,
     message: string,
     readonly code: string = CODE_BY_STATUS[statusCode] ?? 'ERROR',
+    readonly details?: ApiErrorDetail[],
   ) {
     super(message);
     this.name = 'ApiError';
@@ -71,7 +78,10 @@ function describePgError(code: string, error: any): { status: number; body: ApiE
 
 function describeError(error: FastifyError | Error): { status: number; body: ApiErrorBody } {
   if (error instanceof ApiError) {
-    return { status: error.statusCode, body: { error: error.message, code: error.code } };
+    return {
+      status: error.statusCode,
+      body: { error: error.message, code: error.code, ...(error.details ? { details: error.details } : {}) },
+    };
   }
   if (error instanceof ZodError) {
     return {

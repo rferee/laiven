@@ -85,6 +85,15 @@ export async function reorderAttribute(
   return data;
 }
 
+/** Sets the whole order at once. `attributeIds` must list every attribute exactly once. */
+export async function reorderAttributes(projectId: string, attributeIds: string[]) {
+  const { data } = await apiClient.put<{ success: true }>(
+    `/projects/${projectId}/attributes/order`,
+    { attributeIds },
+  );
+  return data;
+}
+
 export async function deleteAttribute(projectId: string, id: string) {
   await apiClient.delete(`/projects/${projectId}/attributes/${id}`);
 }

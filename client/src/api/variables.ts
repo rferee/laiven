@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import type { RegenerationStatus } from '@/api/words';
 
 export interface VariableItem {
   value: string | number | boolean;
@@ -15,6 +16,8 @@ export interface Variable {
   description?: string;
   createdAt: string;
   updatedAt: string;
+  /** Present when the save regenerated derivatives. May still be running. */
+  regeneration?: RegenerationStatus;
 }
 
 export interface CreateVariableData {

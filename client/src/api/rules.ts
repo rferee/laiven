@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import type { RegenerationStatus } from '@/api/words';
 
 export interface RuleNode {
   id: string;
@@ -38,6 +39,13 @@ export interface RuleUsage {
   derivativeTypes: RuleUsageDerivative[];
 }
 
+/** A problem that doesn't stop a graph from being saved. */
+export interface GraphWarning {
+  code: string;
+  message: string;
+  nodeId?: string;
+}
+
 export interface Rule {
   id: string;
   projectId: string;
@@ -49,6 +57,10 @@ export interface Rule {
   updatedAt: string;
   deletedAt: string | null;
   usage: RuleUsage;
+  /** Present when the save included a graph. */
+  graphWarnings?: GraphWarning[];
+  /** Present when the save regenerated derivatives. May still be running. */
+  regeneration?: RegenerationStatus;
 }
 
 export interface CreateRuleData {
@@ -67,6 +79,7 @@ export interface UpdateRuleData {
 
 export interface RuleTestInput {
   attributeValues: Record<string, unknown>;
+  derivativeValues?: Record<string, string | null>;
 }
 
 export interface RuleTestTrace {
@@ -78,7 +91,11 @@ export interface RuleTestTrace {
 }
 
 export interface RuleTestResult {
+  /** 'error' means the rule could not run: neither a pass nor a fail. */
+  status: 'pass' | 'fail' | 'error';
   pass: boolean;
+  error?: string;
+  errorCode?: string;
   message?: string;
   trace: RuleTestTrace[];
   touchedAttributes?: string[];

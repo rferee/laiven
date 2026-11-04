@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import { eq } from 'drizzle-orm';
+import { db } from '../db/connection.js';
+import { builders } from '../db/schema/index.js';
 
 vi.mock('@fastify/rate-limit', () => ({
   default: async () => {},
@@ -195,15 +198,26 @@ describe('Builders — Extended', () => {
     expect(res.json().value).toBe('bnn');
   });
 
-  // 7. replace_pattern with invalid regex — reported, not swallowed
-  it('replace_pattern: invalid regex is reported as an error', async () => {
+  // 7. replace_pattern with invalid regex — refused when saved, reported when it runs
+  it('replace_pattern: invalid regex is refused on save and reported when already stored', async () => {
     const graph = simpleGraph('t7', 'replace_pattern', {
       pattern: '[invalid',
       replaceWith: '',
       flags: 'g',
     });
-    const builder = await createBuilder('test-builder-bad-regex', graph);
+    const saveRes = await inject(app, adminCookies, {
+      method: 'POST',
+      url: base(),
+      payload: { name: 'test-builder-bad-regex', graph },
+    });
+    expect(saveRes.statusCode).toBe(400);
+    expect(saveRes.json().code).toBe('INVALID_GRAPH');
+    expect(saveRes.json().details[0].issue).toBe('invalid_regex');
+
+    // A graph stored before saves were checked still fails closed
+    const builder = await createBuilder('test-builder-bad-regex', simpleGraph('t7b', 'to_uppercase', {}));
     cleanupIds.push(builder.id);
+    await db.update(builders).set({ graph: graph as any }).where(eq(builders.id, builder.id));
 
     const res = await testBuilder(builder.id, { word: 'hello' });
     expect(res.statusCode).toBe(200);
