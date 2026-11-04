@@ -65,6 +65,8 @@ export default function CreateApiKeyModal({ opened, onClose, onCreated }: Create
 
   // The next opening starts clean, with no input or failure from this one.
   function handleClose() {
+    // A key on its way must reach its one-time reveal, and a second one mustn't replace it.
+    if (mutation.isPending) return;
     form.reset();
     mutation.reset();
     onClose();
@@ -126,7 +128,7 @@ export default function CreateApiKeyModal({ opened, onClose, onCreated }: Create
           )}
 
           <Group justify="flex-end">
-            <Button variant="subtle" onClick={handleClose}>Cancel</Button>
+            <Button variant="subtle" onClick={handleClose} disabled={mutation.isPending}>Cancel</Button>
             <Button type="submit" loading={mutation.isPending}>Create</Button>
           </Group>
         </Stack>

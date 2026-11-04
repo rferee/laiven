@@ -417,6 +417,8 @@ export default function DerivativeTypesPage() {
   };
 
   const handleCloseCreate = () => {
+    // Its result would land in whatever this dialog holds by then.
+    if (createMutation.isPending) return;
     closeCreate();
     createForm.reset();
     createMutation.reset();

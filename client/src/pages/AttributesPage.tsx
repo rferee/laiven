@@ -88,6 +88,8 @@ interface AttributeFormValues {
   description: string;
   options: string[];
   uniqueMode: UniqueMode;
+  /** A one-of saved without options, as older ones may be: other edits still go through. */
+  storedWithoutOptions: boolean;
 }
 
 function useAttributeForm() {
@@ -99,6 +101,7 @@ function useAttributeForm() {
       description: '',
       options: [],
       uniqueMode: 'off',
+      storedWithoutOptions: false,
     },
     validate: {
       name: (v) => {
@@ -107,7 +110,7 @@ function useAttributeForm() {
       },
       options: (v, values) => {
         if (values.type !== 'one-of') return null;
-        if (v.length === 0) return 'Add at least one option';
+        if (v.length === 0) return values.storedWithoutOptions ? null : 'Add at least one option';
         return v.some((option) => option.length > MAX_OPTION_LENGTH)
           ? `An option must be at most ${MAX_OPTION_LENGTH} characters`
           : null;
@@ -337,13 +340,17 @@ export default function AttributesPage() {
         type: values.type,
         required: values.required,
         description: values.description.trim() || null,
-        options: values.type === 'one-of' ? values.options : undefined,
+        // A one-of saved without options stays that way until someone gives it some. The
+        // server keeps what it has when none are sent, and refuses an empty list.
+        options: values.type === 'one-of' && values.options.length > 0 ? values.options : undefined,
         uniqueMode: values.uniqueMode,
       },
     });
   };
 
   const handleCloseCreate = () => {
+    // Its result would land in whatever this dialog holds by then.
+    if (createMutation.isPending) return;
     closeCreate();
     createForm.reset();
     createMutation.reset();
@@ -362,6 +369,7 @@ export default function AttributesPage() {
       description: attr.description ?? '',
       options: attr.options ?? [],
       uniqueMode: attr.uniqueMode ?? 'off',
+      storedWithoutOptions: attr.type === 'one-of' && !attr.options?.length,
     };
     setExpandedId(attr.id);
     editForm.setValues(values);

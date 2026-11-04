@@ -21,7 +21,7 @@ import {
   Tooltip,
 } from '@mantine/core';
 import { useForm } from '@mantine/form';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   IconPlus,
   IconEdit,
@@ -81,6 +81,8 @@ function CreateUserModal({
   });
 
   const handleClose = () => {
+    // Its result would land in whatever this dialog holds by then.
+    if (mutation.isPending) return;
     form.reset();
     setError(null);
     onClose();
@@ -154,6 +156,8 @@ function CreateUserModal({
   );
 }
 
+const EDIT_USER_MUTATION_KEY = ['users', 'update'];
+
 type EditUserValues = Required<Pick<UpdateUserData, 'email' | 'displayName' | 'password' | 'role'>>;
 
 // Rendered only while a user is selected and keyed by user, so its fields always
@@ -180,6 +184,7 @@ function EditUserForm({ user, onClose }: { user: UserRecord; onClose: () => void
   });
 
   const mutation = useMutation({
+    mutationKey: EDIT_USER_MUTATION_KEY,
     mutationFn: (data: UpdateUserData) => updateUser(user.id, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['users'] });
@@ -255,7 +260,7 @@ function EditUserForm({ user, onClose }: { user: UserRecord; onClose: () => void
             {...form.getInputProps('role')}
           />
           <Group justify="flex-end">
-            <Button variant="default" onClick={onClose}>
+            <Button variant="default" onClick={onClose} disabled={mutation.isPending}>
               Cancel
             </Button>
             <Button type="submit" loading={mutation.isPending}>
@@ -275,10 +280,15 @@ function EditUserModal({
   onClose: () => void;
   user: UserRecord | null;
 }) {
+  // The save closes this dialog when it finishes. Closed by hand before then, another
+  // user's edit could be open by that time, and it would close that one.
+  const saving = useIsMutating({ mutationKey: EDIT_USER_MUTATION_KEY }) > 0;
   return (
     <Modal
       opened={!!user}
-      onClose={onClose}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
       title="Edit User"
       size="md"
       closeOnClickOutside={false}
@@ -313,6 +323,7 @@ function DeleteUserModal({
   });
 
   const handleClose = () => {
+    if (mutation.isPending) return;
     setError(null);
     onClose();
   };

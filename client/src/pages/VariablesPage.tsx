@@ -87,63 +87,68 @@ interface VariableFormValues {
   items: FormItem[];
   /** The "Add new item" box. Text left there is saved with the list, not dropped. */
   pendingItem: string;
+  /** A constant stored with no value: editing its name doesn't have to give it one. */
+  storedWithoutValue: boolean;
 }
 
 function quoted(value: string): string {
   return `"${value.length > 40 ? `${value.slice(0, 40)}...` : value}"`;
 }
 
+/**
+ * What is stored for a typed value. A string is a literal that builders use exactly as it
+ * stands, spaces included, and it may be empty. The server reads numbers past their spaces.
+ */
+function storedValue(value: string, dataType: Variable['dataType']): string {
+  return dataType === 'string' ? value : value.trim();
+}
+
 /** Values are never converted: one that doesn't fit the data type is reported as it stands. */
 function valueProblem(value: string, dataType: Variable['dataType']): string | null {
-  const trimmed = value.trim();
-  if (!trimmed) return 'Value is required';
-  if (trimmed.length > MAX_ITEM_LENGTH) return `A value must be at most ${MAX_ITEM_LENGTH} characters`;
-  if (dataType === 'integer' && !(/^[+-]?\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed)))) {
-    return `${quoted(trimmed)} is not a whole number`;
+  const stored = storedValue(value, dataType);
+  if (!stored && dataType !== 'string') return 'Value is required';
+  if (stored.length > MAX_ITEM_LENGTH) return `A value must be at most ${MAX_ITEM_LENGTH} characters`;
+  if (dataType === 'integer' && !(/^[+-]?\d+$/.test(stored) && Number.isSafeInteger(Number(stored)))) {
+    return `${quoted(stored)} is not a whole number`;
   }
-  if (dataType === 'boolean' && trimmed !== 'true' && trimmed !== 'false') {
-    return `${quoted(trimmed)} is not true or false`;
+  if (dataType === 'boolean' && stored !== 'true' && stored !== 'false') {
+    return `${quoted(stored)} is not true or false`;
   }
   return null;
 }
 
-/** The problem of each row. A repeated value is reported on its later rows. */
-function itemProblems(items: FormItem[], dataType: Variable['dataType']): (string | null)[] {
+/** A list may hold a value twice, and the graphs reading it see both. This only points it out. */
+function repeatNotes(items: FormItem[], dataType: Variable['dataType']): (string | null)[] {
   const seen = new Set<string>();
   return items.map((item) => {
-    const trimmed = item.value.trim();
-    if (seen.has(trimmed)) return `${quoted(trimmed)} is already in the list`;
-    seen.add(trimmed);
-    return valueProblem(item.value, dataType);
+    const stored = storedValue(item.value, dataType);
+    if (seen.has(stored)) return 'Also earlier in the list';
+    seen.add(stored);
+    return null;
   });
-}
-
-function newItemProblem(value: string, items: FormItem[], dataType: Variable['dataType']): string | null {
-  const trimmed = value.trim();
-  return items.some((item) => item.value.trim() === trimmed)
-    ? `${quoted(trimmed)} is already in the list`
-    : valueProblem(trimmed, dataType);
 }
 
 /** What the "Add new item" box adds to the list on save. A boolean list adds as it is picked. */
 function pendingValue({ kind, dataType, pendingItem }: VariableFormValues): string {
-  return kind === 'array' && dataType !== 'boolean' ? pendingItem.trim() : '';
+  return kind === 'array' && dataType !== 'boolean' ? storedValue(pendingItem, dataType) : '';
 }
 
 function validateItems(items: FormItem[], values: VariableFormValues): string | null {
   if (values.kind === 'constant') {
     // The switch shows an unset boolean as false, and that is what gets saved.
     if (values.dataType === 'boolean' && items.length === 0) return null;
-    return valueProblem(items[0]?.value ?? '', values.dataType);
+    // Nothing entered isn't the same as an entered empty string.
+    if (items.length === 0) return values.storedWithoutValue ? null : 'Value is required';
+    return valueProblem(items[0].value, values.dataType);
   }
-  return itemProblems(items, values.dataType).some(Boolean) ? 'Fix the highlighted values' : null;
+  return items.some((item) => valueProblem(item.value, values.dataType)) ? 'Fix the highlighted values' : null;
 }
 
 function toItemsPayload(values: VariableFormValues) {
   const { kind, dataType, items } = values;
   if (kind === 'constant' && dataType === 'boolean' && items.length === 0) return [{ value: 'false' }];
   const pending = pendingValue(values);
-  return [...items.map((item) => item.value.trim()), ...(pending ? [pending] : [])].map((value) => ({ value }));
+  return [...items.map((item) => storedValue(item.value, dataType)), ...(pending ? [pending] : [])].map((value) => ({ value }));
 }
 
 function useVariableForm() {
@@ -154,6 +159,7 @@ function useVariableForm() {
       dataType: 'string',
       items: [],
       pendingItem: '',
+      storedWithoutValue: false,
     },
     validate: {
       name: (v) => {
@@ -163,7 +169,7 @@ function useVariableForm() {
       items: validateItems,
       pendingItem: (_value, values) => {
         const pending = pendingValue(values);
-        return pending ? newItemProblem(pending, values.items, values.dataType) : null;
+        return pending ? valueProblem(pending, values.dataType) : null;
       },
     },
   });
@@ -207,9 +213,10 @@ interface ItemValueInputProps {
   onChange: (value: string) => void;
   dataType: Variable['dataType'];
   error: string | null;
+  note: string | null;
 }
 
-function ItemValueInput({ value, onChange, dataType, error }: ItemValueInputProps) {
+function ItemValueInput({ value, onChange, dataType, error, note }: ItemValueInputProps) {
   if (dataType === 'boolean') {
     return (
       <Select
@@ -220,6 +227,7 @@ function ItemValueInput({ value, onChange, dataType, error }: ItemValueInputProp
         style={{ flex: 1 }}
         onChange={(val) => onChange(val ?? '')}
         error={error}
+        description={note}
       />
     );
   }
@@ -231,6 +239,7 @@ function ItemValueInput({ value, onChange, dataType, error }: ItemValueInputProp
       style={{ flex: 1 }}
       onChange={(e) => onChange(e.currentTarget.value)}
       error={error}
+      description={note}
     />
   );
 }
@@ -249,16 +258,16 @@ interface ItemsEditorProps {
 function ItemsEditor({ items, onChange, dataType, error, newValue, onNewValueChange, newValueSaveError }: ItemsEditorProps) {
   const [newValueError, setNewValueError] = useState<string | null>(null);
 
-  const problems = itemProblems(items, dataType);
-  const problemById = new Map(items.map((item, index) => [item.id, problems[index]]));
+  const notes = repeatNotes(items, dataType);
+  const noteById = new Map(items.map((item, index) => [item.id, notes[index]]));
 
   const addItem = (value: string) => {
-    const trimmed = value.trim();
-    if (!trimmed) return;
-    const problem = newItemProblem(trimmed, items, dataType);
+    const stored = storedValue(value, dataType);
+    if (!stored) return;
+    const problem = valueProblem(stored, dataType);
     setNewValueError(problem);
     if (problem) return;
-    onChange([...items, { id: randomId(), value: trimmed }]);
+    onChange([...items, { id: randomId(), value: stored }]);
     onNewValueChange('');
   };
 
@@ -307,7 +316,8 @@ function ItemsEditor({ items, onChange, dataType, error, newValue, onNewValueCha
                 <ItemValueInput
                   value={item.value}
                   dataType={dataType}
-                  error={problemById.get(item.id) ?? null}
+                  error={valueProblem(item.value, dataType)}
+                  note={noteById.get(item.id) ?? null}
                   onChange={(value) =>
                     onChange(items.map((other) => (other.id === item.id ? { ...other, value } : other)))
                   }
@@ -402,7 +412,9 @@ function VariableForm({
   };
 
   const handleConstantChange = (value: string) => {
-    form.setFieldValue('items', value === '' ? [] : [{ id: items[0]?.id ?? randomId(), value }]);
+    // A string that was typed and cleared is the empty string. Only numbers need a value.
+    const cleared = value === '' && (dataType !== 'string' || items.length === 0);
+    form.setFieldValue('items', cleared ? [] : [{ id: items[0]?.id ?? randomId(), value }]);
   };
 
   return (
@@ -496,7 +508,8 @@ export default function VariablesPage() {
 
   const createMutation = useMutation({
     mutationFn: (payload: CreateVariableData) => createVariable(projectId!, payload),
-    onSuccess: () => {
+    onSuccess: (created) => {
+      reportRegeneration(created.regeneration);
       queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'variables'] });
       closeCreate();
       createForm.reset();
@@ -547,6 +560,8 @@ export default function VariablesPage() {
   };
 
   const handleCloseCreate = () => {
+    // Its result would land in whatever this dialog holds by then.
+    if (createMutation.isPending) return;
     closeCreate();
     createForm.reset();
     createMutation.reset();
@@ -564,6 +579,7 @@ export default function VariablesPage() {
       dataType: v.dataType,
       items: v.items.map((item) => ({ id: randomId(), value: String(item.value) })),
       pendingItem: '',
+      storedWithoutValue: v.items.length === 0,
     };
     setExpandedId(v.id);
     editForm.setValues(values);
