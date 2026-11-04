@@ -6,21 +6,26 @@
 
 export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const MAX_TEXT_LENGTH = 255;
-export const MAX_EMAIL_LENGTH = 600;
+export const MAX_EMAIL_BYTES = 2000;
 export const MIN_PASSWORD_LENGTH = 8;
 // bcrypt ignores everything after the first 72 bytes, so the server refuses more.
 export const MAX_PASSWORD_BYTES = 72;
 
-/** Length as the server counts it: characters of the text in the form it is stored. */
+/** Length as the server counts it for text it stores as sent: characters, not surrogates. */
 export function characterCount(value: string): number {
-  return [...value.normalize('NFC')].length;
+  return [...value].length;
+}
+
+/** The same for what the server stores in NFC: attribute, type and variable names, options, identifiers. */
+export function nfcCharacterCount(value: string): number {
+  return characterCount(value.normalize('NFC'));
 }
 
 /** Validate an email field (required, format, length). */
 export function validateEmail(value: string): string | null {
   const email = value.trim();
   if (!email) return 'Email is required';
-  if (email.length > MAX_EMAIL_LENGTH) return `Email must be at most ${MAX_EMAIL_LENGTH} characters`;
+  if (new TextEncoder().encode(email).length > MAX_EMAIL_BYTES) return 'Email is too long';
   if (!EMAIL_REGEX.test(email)) return 'Invalid email address';
   return null;
 }

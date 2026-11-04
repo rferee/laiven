@@ -34,7 +34,7 @@ import EmptyStateCard from '@/components/EmptyStateCard';
 import ExpandableCrudRow from '@/components/ExpandableCrudRow';
 import { useProjectRole } from '@/hooks/useProjectRole';
 import { getApiErrorMessage } from '@/utils/errors';
-import { characterCount } from '@/utils/validation';
+import { nfcCharacterCount } from '@/utils/validation';
 import {
   getAttributes,
   createAttribute,
@@ -107,12 +107,12 @@ function useAttributeForm() {
     validate: {
       name: (v) => {
         if (!v.trim()) return 'Name is required';
-        return characterCount(v.trim()) > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
+        return nfcCharacterCount(v.trim()) > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
       },
       options: (v, values) => {
         if (values.type !== 'one-of') return null;
         if (v.length === 0) return values.storedWithoutOptions ? null : 'Add at least one option';
-        return v.some((option) => characterCount(option.trim()) > MAX_OPTION_LENGTH)
+        return v.some((option) => nfcCharacterCount(option.trim()) > MAX_OPTION_LENGTH)
           ? `An option must be at most ${MAX_OPTION_LENGTH} characters`
           : null;
       },

@@ -33,7 +33,7 @@ import ExpandableCrudRow from '@/components/ExpandableCrudRow';
 import { useProjectRole } from '@/hooks/useProjectRole';
 import { useRegenerationReport } from '@/hooks/useRegenerationReport';
 import { getApiErrorMessage } from '@/utils/errors';
-import { characterCount } from '@/utils/validation';
+import { characterCount, nfcCharacterCount } from '@/utils/validation';
 import {
   getVariables,
   createVariable,
@@ -114,7 +114,7 @@ function storedValue(value: string, dataType: Variable['dataType']): string {
 function valueProblem(value: string, dataType: Variable['dataType']): string | null {
   const stored = storedValue(value, dataType);
   if (!stored && !isLiteralText(dataType)) return 'Value is required';
-  if ([...stored].length > MAX_ITEM_LENGTH) return `A value must be at most ${MAX_ITEM_LENGTH} characters`;
+  if (characterCount(stored) > MAX_ITEM_LENGTH) return `A value must be at most ${MAX_ITEM_LENGTH} characters`;
   // Digits beyond the range a number holds exactly are fine: the engine keeps them as digits.
   if (dataType === 'integer' && !(/^[+-]?\d+$/.test(stored) && Number.isInteger(Number(stored)))) {
     return `${quoted(stored)} is not a whole number`;
@@ -172,7 +172,7 @@ function useVariableForm() {
     validate: {
       name: (v) => {
         if (!v.trim()) return 'Name is required';
-        return characterCount(v.trim()) > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
+        return nfcCharacterCount(v.trim()) > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
       },
       items: validateItems,
       pendingItem: (_value, values) => {

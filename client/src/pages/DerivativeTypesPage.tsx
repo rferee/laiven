@@ -53,7 +53,7 @@ import EmptyStateCard from '@/components/EmptyStateCard';
 import { useProjectRole } from '@/hooks/useProjectRole';
 import { useRegenerationReport } from '@/hooks/useRegenerationReport';
 import { getApiErrorMessage } from '@/utils/errors';
-import { characterCount } from '@/utils/validation';
+import { nfcCharacterCount } from '@/utils/validation';
 import { queryKeys } from '@/utils/queryKeys';
 
 /** These errors show in the form, so the app-wide notification stays out of it. */
@@ -74,13 +74,13 @@ function slugify(name: string): string {
 
 function validateName(value: string): string | null {
   if (!value.trim()) return 'Name is required';
-  return characterCount(value.trim()) > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
+  return nfcCharacterCount(value.trim()) > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
 }
 
 function validateIdentifier(value: string): string | null {
   const identifier = value.trim().normalize('NFC');
   if (!identifier) return 'Identifier is required';
-  if (characterCount(identifier) > MAX_IDENTIFIER_LENGTH) return `Identifier must be at most ${MAX_IDENTIFIER_LENGTH} characters`;
+  if (nfcCharacterCount(identifier) > MAX_IDENTIFIER_LENGTH) return `Identifier must be at most ${MAX_IDENTIFIER_LENGTH} characters`;
   if (!/^[\p{L}\p{M}\p{N}_-]+$/u.test(identifier)) return 'Identifier may only contain letters, digits, _ and -';
   return RESERVED_IDENTIFIERS.has(identifier) ? 'This identifier is reserved' : null;
 }
