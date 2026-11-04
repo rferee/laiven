@@ -32,6 +32,7 @@ import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
 import ExpandableCrudRow from '@/components/ExpandableCrudRow';
+import { useProjectRole } from '@/hooks/useProjectRole';
 import { getApiErrorMessage } from '@/utils/errors';
 import {
   getAttributes,
@@ -124,6 +125,8 @@ interface AttributeFormProps {
   submitLabel: string;
   /** The attribute being edited. Absent when creating one. */
   attribute?: Attribute;
+  /** Shows the values for someone who can't change them. */
+  readOnly?: boolean;
 }
 
 function AttributeForm({
@@ -134,96 +137,101 @@ function AttributeForm({
   onCancel,
   submitLabel,
   attribute,
+  readOnly = false,
 }: AttributeFormProps) {
   const buttonSize = attribute ? 'xs' : 'sm';
 
   return (
     <form onSubmit={form.onSubmit(onSubmit)}>
-      <Stack gap="sm">
-        <Group grow align="flex-start">
-          <TextInput
-            label="Name"
-            placeholder="e.g. Word Type, Pronunciation"
-            withAsterisk
-            autoFocus={!attribute}
-            {...form.getInputProps('name')}
-          />
-          <Select
-            label="Type"
-            data={ATTRIBUTE_TYPES}
-            withAsterisk
-            allowDeselect={false}
-            {...form.getInputProps('type')}
-          />
-          <Switch
-            label="Required"
-            mt={28}
-            checked={form.values.required}
-            onChange={(e) => form.setFieldValue('required', e.currentTarget.checked)}
-            style={{ flexGrow: 0, flexShrink: 0 }}
-          />
-        </Group>
-        {attribute ? (
-          <>
+      <fieldset disabled={readOnly} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+        <Stack gap="sm">
+          <Group grow align="flex-start">
             <TextInput
-              label="Identifier"
-              value={attribute.identifier}
-              disabled
-              description="Fixed at creation: rules, builders and word data refer to it. Renaming only changes the display name."
+              label="Name"
+              placeholder="e.g. Word Type, Pronunciation"
+              withAsterisk
+              autoFocus={!attribute}
+              {...form.getInputProps('name')}
             />
-            {form.values.type !== attribute.type && (
-              <Alert color="sunset" variant="light" icon={<IconAlertCircle size={16} />}>
-                The type can only change while no word has a value for this attribute. Values are not converted.
-              </Alert>
-            )}
-          </>
-        ) : (
-          <Text size="xs" c="dimmed">
-            The identifier is generated from the name and can't change later.
-          </Text>
-        )}
-        <Input.Wrapper
-          label="Unique"
-          description="If set, only one word in this project can have this attribute value."
-        >
-          <SegmentedControl
-            fullWidth
-            mt={4}
-            data={UNIQUE_MODE_OPTIONS}
-            value={form.values.uniqueMode}
-            onChange={(val) => form.setFieldValue('uniqueMode', val as UniqueMode)}
+            <Select
+              label="Type"
+              data={ATTRIBUTE_TYPES}
+              withAsterisk
+              allowDeselect={false}
+              {...form.getInputProps('type')}
+            />
+            <Switch
+              label="Required"
+              mt={28}
+              checked={form.values.required}
+              onChange={(e) => form.setFieldValue('required', e.currentTarget.checked)}
+              style={{ flexGrow: 0, flexShrink: 0 }}
+            />
+          </Group>
+          {attribute ? (
+            <>
+              <TextInput
+                label="Identifier"
+                value={attribute.identifier}
+                disabled
+                description="Fixed at creation: rules, builders and word data refer to it. Renaming only changes the display name."
+              />
+              {form.values.type !== attribute.type && (
+                <Alert color="sunset" variant="light" icon={<IconAlertCircle size={16} />}>
+                  The type can only change while no word has a value for this attribute. Values are not converted.
+                </Alert>
+              )}
+            </>
+          ) : (
+            <Text size="xs" c="dimmed">
+              The identifier is generated from the name and can't change later.
+            </Text>
+          )}
+          <Input.Wrapper
+            label="Unique"
+            description="If set, only one word in this project can have this attribute value."
+          >
+            <SegmentedControl
+              fullWidth
+              mt={4}
+              data={UNIQUE_MODE_OPTIONS}
+              value={form.values.uniqueMode}
+              onChange={(val) => form.setFieldValue('uniqueMode', val as UniqueMode)}
+            />
+          </Input.Wrapper>
+          <Textarea
+            label="Description"
+            placeholder="Optional description of this attribute"
+            autosize
+            minRows={2}
+            {...form.getInputProps('description')}
           />
-        </Input.Wrapper>
-        <Textarea
-          label="Description"
-          placeholder="Optional description of this attribute"
-          autosize
-          minRows={2}
-          {...form.getInputProps('description')}
-        />
-        {form.values.type === 'one-of' && (
-          <TagsInput
-            label="Options"
-            placeholder="Type an option and press Enter"
-            description="Define the allowed values for this attribute"
-            withAsterisk
-            {...form.getInputProps('options')}
-          />
-        )}
-        {errorMessage && (
-          <Alert color="red" variant="light">
-            {errorMessage}
-          </Alert>
-        )}
-        <Group justify="flex-end" gap="sm">
-          <Button variant="default" size={buttonSize} onClick={onCancel}>
-            Cancel
-          </Button>
-          <Button type="submit" size={buttonSize} loading={isPending}>
-            {submitLabel}
-          </Button>
-        </Group>
-      </Stack>
+          {form.values.type === 'one-of' && (
+            <TagsInput
+              label="Options"
+              placeholder="Type an option and press Enter"
+              description="Define the allowed values for this attribute"
+              withAsterisk
+              {...form.getInputProps('options')}
+            />
+          )}
+          {errorMessage && (
+            <Alert color="red" variant="light">
+              {errorMessage}
+            </Alert>
+          )}
+          {!readOnly && (
+            <Group justify="flex-end" gap="sm">
+              <Button variant="default" size={buttonSize} onClick={onCancel} disabled={isPending}>
+                Cancel
+              </Button>
+              <Button type="submit" size={buttonSize} loading={isPending}>
+                {submitLabel}
+              </Button>
+            </Group>
+          )}
+        </Stack>
+      </fieldset>
     </form>
   );
 }
@@ -234,6 +242,7 @@ export default function AttributesPage() {
   const [createOpened, { open: openCreate, close: closeCreate }] = useDisclosure(false);
   const [deleteTarget, setDeleteTarget] = useState<Attribute | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const { canAdminister } = useProjectRole(projectId);
 
   const queryKey = queryKeys.attributes(projectId);
 
@@ -361,6 +370,8 @@ export default function AttributesPage() {
   };
 
   const handleHeaderClick = (attr: Attribute) => {
+    // The open row waits for its save, so the outcome lands in the form it came from.
+    if (updateMutation.isPending) return;
     if (expandedId && editForm.isDirty()) {
       confirmDiscardChanges(() => toggleExpanded(attr));
     } else {
@@ -391,9 +402,11 @@ export default function AttributesPage() {
         title="Attributes"
         description="Define the fields that each word in your language will have."
         actions={
-          <Button size="sm" leftSection={<IconPlus size={16} />} onClick={openCreate}>
-            Add Attribute
-          </Button>
+          canAdminister && (
+            <Button size="sm" leftSection={<IconPlus size={16} />} onClick={openCreate}>
+              Add Attribute
+            </Button>
+          )
         }
       />
 
@@ -404,18 +417,22 @@ export default function AttributesPage() {
           icon={<IconListDetails size={48} stroke={1} color="var(--mantine-color-dimmed)" />}
           title="No attributes defined yet"
           description="Attributes define the fields that each word in your language will have."
-          action={{
-            label: 'Create your first attribute',
-            icon: <IconPlus size={16} />,
-            onClick: openCreate,
-          }}
+          action={
+            canAdminister
+              ? {
+                  label: 'Create your first attribute',
+                  icon: <IconPlus size={16} />,
+                  onClick: openCreate,
+                }
+              : undefined
+          }
         />
       ) : (
         <Stack gap="xs">
           <SortableList
             items={attributes}
             onReorder={(attributeIds) => reorderMutation.mutate(attributeIds)}
-            disabled={reorderMutation.isPending}
+            disabled={reorderMutation.isPending || !canAdminister}
             renderItem={(attr, _isDragging, dragHandleProps) => {
               const badges: { label: string; color?: string }[] = [
                 { label: AttributeTypeLabel(attr.type), color: TYPE_COLORS[attr.type] ?? 'gray' },
@@ -446,8 +463,8 @@ export default function AttributesPage() {
                   }
                   expanded={expandedId === attr.id}
                   onToggle={() => handleHeaderClick(attr)}
-                  onDelete={() => handleOpenDelete(attr)}
-                  dragHandle={dragHandleProps}
+                  onDelete={canAdminister ? () => handleOpenDelete(attr) : undefined}
+                  dragHandle={canAdminister ? dragHandleProps : undefined}
                   rowLabel={attr.name}
                   deleteAriaLabel={`Delete ${attr.name}`}
                   expandedContent={
@@ -465,6 +482,7 @@ export default function AttributesPage() {
                           onCancel={() => toggleExpanded(attr)}
                           submitLabel="Save Changes"
                           attribute={attr}
+                          readOnly={!canAdminister}
                         />
                       </div>
                     )

@@ -88,9 +88,17 @@ function assertUniqueModeFits(type: Attribute['type'], mode: Attribute['uniqueMo
   }
 }
 
-/** The options an attribute stores for this type. Other types have none. */
+/**
+ * The options an attribute stores for this type. Other types have none. A one-of with
+ * no options would leave words nothing to choose. Older ones may exist, and a save that
+ * doesn't touch their options or type still goes through, see the update route.
+ */
 function resolveOptions(type: Attribute['type'], submitted: string[] | undefined, current: string[] | null) {
-  if (type === 'one_of') return submitted ?? current ?? [];
+  if (type === 'one_of') {
+    const next = submitted ?? current ?? [];
+    if (next.length === 0) throw badRequest('A one-of attribute needs at least one option');
+    return next;
+  }
   if (submitted && submitted.length > 0) throw badRequest('Only one-of attributes can have options');
   return null;
 }
@@ -271,7 +279,9 @@ export async function attributeRoutes(app: FastifyInstance) {
         setValues.type = nextType;
       }
 
-      const nextOptions = resolveOptions(nextType, body.options, existing.options);
+      const nextOptions = nextType === existing.type && body.options === undefined
+        ? existing.options
+        : resolveOptions(nextType, body.options, existing.options);
       if (existing.type === 'one_of' && nextType === 'one_of' && body.options !== undefined) {
         await assertOptionsCoverValues(tx, existing, body.options);
       }

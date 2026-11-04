@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { notifications } from '@mantine/notifications';
 import {
@@ -43,13 +43,14 @@ import {
   type UpdateDerivativeTypeData,
 } from '@/api/derivative-types';
 import { getBuilders } from '@/api/builders';
-import { createAndLinkRule, type CreateRuleData } from '@/api/rules';
+import { createAndLinkRule, type CreateRuleData, type Rule } from '@/api/rules';
 import DeleteConfirmModal, { confirmAction } from '@/components/DeleteConfirmModal';
 import LoadErrorAlert from '@/components/LoadErrorAlert';
 import RulePickerModal from '@/components/RulePickerModal';
 import PageHeader from '@/components/PageHeader';
 import SkeletonList from '@/components/SkeletonList';
 import EmptyStateCard from '@/components/EmptyStateCard';
+import { useProjectRole } from '@/hooks/useProjectRole';
 import { useRegenerationReport } from '@/hooks/useRegenerationReport';
 import { getApiErrorMessage } from '@/utils/errors';
 import { queryKeys } from '@/utils/queryKeys';
@@ -164,7 +165,7 @@ function DerivativeTypeForm({
         />
         <Switch
           label="Required"
-          description="If enabled, applicable words must have a value for this derivative"
+          description="Warns when a word this applies to has no value for this derivative"
           checked={form.values.required}
           onChange={(e) => form.setFieldValue('required', e.currentTarget.checked)}
         />
@@ -219,7 +220,9 @@ export default function DerivativeTypesPage() {
   const [deleteTarget, setDeleteTarget] = useState<DerivativeType | null>(null);
   const [pickerForDt, setPickerForDt] = useState<DerivativeType | null>(null);
   const [createRuleForDt, setCreateRuleForDt] = useState<DerivativeType | null>(null);
+  const leftoverRule = useRef<Rule | null>(null);
   const { report: reportRegeneration } = useRegenerationReport(projectId);
+  const { canAdminister } = useProjectRole(projectId);
   const ruleCreateForm = useForm<RuleCreateFormValues>({
     initialValues: { name: '', description: '' },
     validate: {
@@ -303,10 +306,11 @@ export default function DerivativeTypesPage() {
   const updateMutation = useMutation({
     mutationFn: ({ id, payload }: { id: string; payload: UpdateDerivativeTypeData }) =>
       updateDerivativeType(projectId!, id, payload),
-    onSuccess: (updated) => {
+    onSuccess: (updated, { id }) => {
       reportRegeneration(updated.regeneration);
       queryClient.invalidateQueries({ queryKey: queryKeys.derivativeTypes(projectId) });
-      setEditTarget(null);
+      // The dialog may have been closed and opened on another type in the meantime.
+      setEditTarget((current) => (current?.id === id ? null : current));
     },
     onError: shownInForm,
   });
@@ -326,10 +330,6 @@ export default function DerivativeTypesPage() {
     queryClient.invalidateQueries({ queryKey: ['projects', projectId, 'rules'] });
   };
 
-  const notifyLinkError = (err: unknown, fallback: string) => {
-    notifications.show({ title: 'Error', message: getApiErrorMessage(err, fallback), color: 'red' });
-  };
-
   const linkRuleMutation = useMutation({
     mutationFn: ({ dtId, ruleId }: { dtId: string; ruleId: string }) =>
       linkApplicabilityRule(projectId!, dtId, { ruleId }),
@@ -337,7 +337,8 @@ export default function DerivativeTypesPage() {
       invalidateAll();
       reportRegeneration(link.regeneration);
     },
-    onError: (err) => notifyLinkError(err, 'Failed to link the rule.'),
+    // The picker stays open and shows it.
+    onError: shownInForm,
   });
 
   const unlinkRuleMutation = useMutation({
@@ -350,7 +351,11 @@ export default function DerivativeTypesPage() {
     onError: (err) => {
       // The list may be out of date: the rule may already be gone.
       invalidateAll();
-      notifyLinkError(err, 'Failed to unlink the rule.');
+      notifications.show({
+        title: 'Error',
+        message: getApiErrorMessage(err, 'Failed to unlink the rule.'),
+        color: 'red',
+      });
     },
   });
 
@@ -362,8 +367,11 @@ export default function DerivativeTypesPage() {
       dtId: string;
       payload: CreateRuleData;
     }) =>
-      createAndLinkRule(projectId!, payload, (ruleId) =>
-        linkApplicabilityRule(projectId!, dtId, { ruleId }),
+      createAndLinkRule(
+        projectId!,
+        payload,
+        (ruleId) => linkApplicabilityRule(projectId!, dtId, { ruleId }),
+        leftoverRule,
       ),
     onSuccess: (created) => {
       invalidateAll();
@@ -419,6 +427,12 @@ export default function DerivativeTypesPage() {
     updateMutation.reset();
   };
 
+  const handleCloseCreateRule = () => {
+    setCreateRuleForDt(null);
+    ruleCreateForm.reset();
+    createAndLinkMutation.reset();
+  };
+
   const handleOpenDelete = (dt: DerivativeType) => {
     deleteMutation.reset();
     setDeleteTarget(dt);
@@ -445,6 +459,7 @@ export default function DerivativeTypesPage() {
       builderId: dt.builderId ?? null,
       dependencies: dt.dependencies.map((d) => d.derivativeTypeId),
     });
+    editForm.clearErrors();
   };
 
   const deleteDependents = deleteTarget
@@ -471,12 +486,14 @@ export default function DerivativeTypesPage() {
         title="Derivative Types"
         description="Derived word forms (e.g. past tense, plural) that are auto-generated by builders."
         actions={
-          <Button size="sm" leftSection={<IconPlus size={16} />} onClick={openCreate}>
-            Add Derivative Type
-          </Button>
+          canAdminister && (
+            <Button size="sm" leftSection={<IconPlus size={16} />} onClick={openCreate}>
+              Add Derivative Type
+            </Button>
+          )
         }
       />
-      {buildersError && (
+      {buildersError && canAdminister && (
         <LoadErrorAlert
           error={buildersError}
           fallback="Failed to load builders, so a type's builder can't be changed for now."
@@ -492,11 +509,15 @@ export default function DerivativeTypesPage() {
           icon={<IconGitBranch size={48} stroke={1} color="var(--mantine-color-dimmed)" />}
           title="No derivative types defined yet"
           description="Derivative types define derived word forms (e.g. past tense, plural, diminutive) that are auto-generated by builders."
-          action={{
-            label: 'Create your first derivative type',
-            icon: <IconPlus size={16} />,
-            onClick: openCreate,
-          }}
+          action={
+            canAdminister
+              ? {
+                  label: 'Create your first derivative type',
+                  icon: <IconPlus size={16} />,
+                  onClick: openCreate,
+                }
+              : undefined
+          }
         />
       ) : (
         <Card withBorder radius="md" p={0}>
@@ -509,14 +530,17 @@ export default function DerivativeTypesPage() {
                 <Table.Th>Builder</Table.Th>
                 <Table.Th>Dependencies</Table.Th>
                 <Table.Th>Applicability Rules</Table.Th>
-                <Table.Th w={100} ta="right">
-                  Actions
-                </Table.Th>
+                {canAdminister && (
+                  <Table.Th w={100} ta="right">
+                    Actions
+                  </Table.Th>
+                )}
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
               {derivativeTypes.map((dt) => {
                 const applicabilityRules = dt.applicabilityRules ?? [];
+                const anyRuleEnabled = applicabilityRules.some((link) => link.ruleEnabled);
 
                 return (
                   <Table.Tr key={dt.id}>
@@ -586,24 +610,31 @@ export default function DerivativeTypesPage() {
                     </Table.Td>
                     <Table.Td>
                       <Stack gap={4} align="flex-start">
-                        {applicabilityRules.length > 0 ? (
-                          applicabilityRules.map((link) => (
-                            <Group key={link.id} gap={4} wrap="nowrap">
-                              <Badge
-                                size="sm"
-                                variant="light"
-                                color="atlantis"
-                                style={{ cursor: 'pointer', maxWidth: 180 }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  navigate(
-                                    `/projects/${projectId}/rules/${link.ruleId}/editor`,
-                                  );
-                                }}
-                                title={`Open "${link.ruleName}" in editor`}
-                              >
-                                {link.ruleName}
-                              </Badge>
+                        {applicabilityRules.map((link) => (
+                          <Group key={link.id} gap={4} wrap="nowrap">
+                            <Badge
+                              size="sm"
+                              variant="light"
+                              color={link.ruleEnabled ? 'atlantis' : 'gray'}
+                              style={{ cursor: 'pointer', maxWidth: 180 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(
+                                  `/projects/${projectId}/rules/${link.ruleId}/editor`,
+                                );
+                              }}
+                              title={`Open "${link.ruleName}" in editor`}
+                            >
+                              {link.ruleName}
+                            </Badge>
+                            {!link.ruleEnabled && (
+                              <Tooltip label="It isn't evaluated until it is enabled" withArrow>
+                                <Badge size="xs" variant="light" color="gray">
+                                  Disabled
+                                </Badge>
+                              </Tooltip>
+                            )}
+                            {canAdminister && (
                               <Tooltip label="Unlink rule" withArrow>
                                 <ActionIcon
                                   size="xs"
@@ -619,52 +650,57 @@ export default function DerivativeTypesPage() {
                                   <IconTrash size={12} />
                                 </ActionIcon>
                               </Tooltip>
-                            </Group>
-                          ))
-                        ) : (
+                            )}
+                          </Group>
+                        ))}
+                        {!anyRuleEnabled && (
                           <Text size="xs" c="dimmed">
                             Applies to all
                           </Text>
                         )}
-                        <Button
-                          variant="subtle"
-                          size="compact-xs"
-                          color="atlantis"
-                          leftSection={<IconPlus size={12} />}
-                          loading={linkRuleMutation.isPending && linkRuleMutation.variables?.dtId === dt.id}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setPickerForDt(dt);
-                          }}
-                        >
-                          Add rule
-                        </Button>
+                        {canAdminister && (
+                          <Button
+                            variant="subtle"
+                            size="compact-xs"
+                            color="atlantis"
+                            leftSection={<IconPlus size={12} />}
+                            loading={linkRuleMutation.isPending && linkRuleMutation.variables?.dtId === dt.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPickerForDt(dt);
+                            }}
+                          >
+                            Add rule
+                          </Button>
+                        )}
                       </Stack>
                     </Table.Td>
-                    <Table.Td>
-                      <Group gap={4} justify="flex-end">
-                        <Tooltip label="Edit">
-                          <ActionIcon
-                            variant="subtle"
-                            size="sm"
-                            color="blue"
-                            onClick={() => handleOpenEdit(dt)}
-                          >
-                            <IconEdit size={14} />
-                          </ActionIcon>
-                        </Tooltip>
-                        <Tooltip label="Delete">
-                          <ActionIcon
-                            variant="subtle"
-                            size="sm"
-                            color="red"
-                            onClick={() => handleOpenDelete(dt)}
-                          >
-                            <IconTrash size={14} />
-                          </ActionIcon>
-                        </Tooltip>
-                      </Group>
-                    </Table.Td>
+                    {canAdminister && (
+                      <Table.Td>
+                        <Group gap={4} justify="flex-end">
+                          <Tooltip label="Edit">
+                            <ActionIcon
+                              variant="subtle"
+                              size="sm"
+                              color="blue"
+                              onClick={() => handleOpenEdit(dt)}
+                            >
+                              <IconEdit size={14} />
+                            </ActionIcon>
+                          </Tooltip>
+                          <Tooltip label="Delete">
+                            <ActionIcon
+                              variant="subtle"
+                              size="sm"
+                              color="red"
+                              onClick={() => handleOpenDelete(dt)}
+                            >
+                              <IconTrash size={14} />
+                            </ActionIcon>
+                          </Tooltip>
+                        </Group>
+                      </Table.Td>
+                    )}
                   </Table.Tr>
                 );
               })}
@@ -742,16 +778,14 @@ export default function DerivativeTypesPage() {
       <RulePickerModal
         opened={!!pickerForDt}
         onClose={() => setPickerForDt(null)}
-        onPick={(ruleId) => {
-          if (pickerForDt) {
-            linkRuleMutation.mutate({ dtId: pickerForDt.id, ruleId });
-          }
-        }}
+        onPick={(ruleId) =>
+          pickerForDt ? linkRuleMutation.mutateAsync({ dtId: pickerForDt.id, ruleId }) : undefined
+        }
         onCreateNew={() => {
           const dt = pickerForDt;
           setPickerForDt(null);
           if (dt) {
-            ruleCreateForm.reset();
+            handleCloseCreateRule();
             setCreateRuleForDt(dt);
           }
         }}
@@ -762,10 +796,7 @@ export default function DerivativeTypesPage() {
       {/* Inline create-and-link rule modal */}
       <Modal
         opened={!!createRuleForDt}
-        onClose={() => {
-          setCreateRuleForDt(null);
-          ruleCreateForm.reset();
-        }}
+        onClose={handleCloseCreateRule}
         title={createRuleForDt ? `Create rule for ${createRuleForDt.name}` : 'Create rule'}
         size="md"
         closeOnClickOutside={false}
@@ -796,13 +827,7 @@ export default function DerivativeTypesPage() {
               </Alert>
             )}
             <Group justify="flex-end" gap="sm">
-              <Button
-                variant="default"
-                onClick={() => {
-                  setCreateRuleForDt(null);
-                  ruleCreateForm.reset();
-                }}
-              >
+              <Button variant="default" onClick={handleCloseCreateRule}>
                 Cancel
               </Button>
               <Button type="submit" loading={createAndLinkMutation.isPending}>

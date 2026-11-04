@@ -48,8 +48,8 @@ interface ExpandableCrudRowProps {
   expanded: boolean;
   /** Called when the user clicks the row to toggle expansion. */
   onToggle: () => void;
-  /** Called when the trash ActionIcon is clicked. */
-  onDelete: () => void;
+  /** Called when the trash ActionIcon is clicked. Without it there is no trash icon. */
+  onDelete?: () => void;
   /** Pass when the row is rendered inside a `SortableList`. Omit otherwise. */
   dragHandle?: DragHandleProps | DragHandleBundle;
   /** The form or details rendered in the expanded area. */
@@ -141,20 +141,22 @@ export default function ExpandableCrudRow({
           onClick={(e) => e.stopPropagation()}
         >
           {rightSlot}
-          <Tooltip label={deleteAriaLabel}>
-            <ActionIcon
-              variant="subtle"
-              size="sm"
-              color="red"
-              aria-label={deleteAriaLabel}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onDelete();
-              }}
-            >
-              <IconTrash size={14} />
-            </ActionIcon>
-          </Tooltip>
+          {onDelete && (
+            <Tooltip label={deleteAriaLabel}>
+              <ActionIcon
+                variant="subtle"
+                size="sm"
+                color="red"
+                aria-label={deleteAriaLabel}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onDelete();
+                }}
+              >
+                <IconTrash size={14} />
+              </ActionIcon>
+            </Tooltip>
+          )}
         </Group>
       </Group>
 
