@@ -62,8 +62,9 @@ const flowNodes: NodeDefinition[] = [
     inputs: [{ id: 'value', label: 'Value', type: 'string' }],
     outputs: [],
     execute: (_node, inputs) => {
-      if (inputs.value === undefined) throw new Error('The Value input is not connected');
-      return { output: asString(inputs.value), _terminal: true, _type: 'builder' };
+      const value = inputs.value !== undefined ? inputs.value : inputs.input; // "input" is a legacy port in stored graphs
+      if (value === undefined) throw new Error('The Value input is not connected');
+      return { output: asString(value), _terminal: true, _type: 'builder' };
     },
   },
 
@@ -79,7 +80,7 @@ const flowNodes: NodeDefinition[] = [
     ],
     outputs: [{ id: 'output', label: 'Output', type: 'any' }],
     execute: (_node, inputs) => {
-      return { output: inputs.true ?? inputs.false ?? null };
+      return { output: inputs.true ?? inputs.false ?? inputs.input ?? null }; // "input" is a legacy port
     },
   },
 ];

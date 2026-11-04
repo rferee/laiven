@@ -123,13 +123,13 @@ const transformNodes: NodeDefinition[] = [
         key: 'flags',
         label: 'Flags',
         type: 'text',
-        description: 'Empty means g (replace every match). To replace only the first match, enter flags without g, for example u.',
+        description: 'Never set means g (replace every match). Flags without g, including a cleared field, replace only the first match.',
       },
     ],
     execute: (node, inputs, _context, runtime) => {
       const pattern = asString(inputs.pattern ?? node.data.pattern);
       const replaceWith = asString(inputs.replaceWith ?? node.data.replaceWith);
-      const flags = asString(node.data.flags) || 'g';
+      const flags = node.data.flags === undefined || node.data.flags === null ? 'g' : asString(node.data.flags);
       return { output: regexReplace(pattern, flags, asString(inputs.input), replaceWith, runtime?.regexTimeoutMs) };
     },
   },
@@ -199,7 +199,13 @@ const transformNodes: NodeDefinition[] = [
     configFields: [{ key: 'separator', label: 'Separator', type: 'text' }],
     execute: (node, inputs) => {
       const parts = collectInputs(inputs, ['a', 'b']).map(asString).filter(part => part !== '');
-      return { output: parts.join(asString(inputs.separator ?? node.data.separator)) };
+      const separator = asString(inputs.separator ?? node.data.separator);
+      // Checked before joining: many edges from one long value would allocate far past the limit.
+      const length = parts.reduce((sum, part) => sum + part.length, separator.length * Math.max(0, parts.length - 1));
+      if (length > MAX_STRING_LENGTH) {
+        throw new Error(`Result exceeds the limit of ${MAX_STRING_LENGTH} characters`);
+      }
+      return { output: parts.join(separator) };
     },
   },
 

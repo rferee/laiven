@@ -1,7 +1,8 @@
 import { db, closeDatabase } from '../connection.js';
 import { env } from '../../utils/env.js';
 import { isMainModule } from '../../utils/is-main.js';
-import { assertDisposableDatabaseUrl } from '../disposable-db.js';
+import { assertDisposableConnection, assertDisposableDatabaseUrl } from '../disposable-db.js';
+import { sql } from 'drizzle-orm';
 import {
   users,
   projects,
@@ -38,7 +39,11 @@ export async function main({ reset = false }: { reset?: boolean } = {}) {
 
   if (reset) {
     // Tests only ever reset a database that is disposable by name.
-    if (process.env.NODE_ENV === 'test') assertDisposableDatabaseUrl(env.DATABASE_URL);
+    if (process.env.NODE_ENV === 'test') {
+      assertDisposableDatabaseUrl(env.DATABASE_URL);
+      const [{ name }] = await db.execute<{ name: string }>(sql`SELECT current_database() AS name`);
+      assertDisposableConnection(name);
+    }
 
     // ── 1. Clear existing data (FK-safe order) ────────────────────────
     console.log('Clearing existing data...');

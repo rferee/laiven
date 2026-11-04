@@ -1185,7 +1185,7 @@ describe('Flow control nodes', () => {
       expect(result.output).toBe('built-value');
     });
 
-    it('reports an error when connected to anything but the value port', () => {
+    it('still reads the legacy input port used by stored graphs', () => {
       const input = makeNode('in', 'literal_value', { value: 'from-input' });
       const ret = makeNode('r', 'return_builder');
       const graph: NodeGraph = {
@@ -1193,8 +1193,8 @@ describe('Flow control nodes', () => {
         edges: [makeEdge('in', 'output', 'r', 'input')],
       };
       const result = executeGraph(graph, emptyCtx());
-      expect(result.success).toBe(false);
-      expect(result.output).toBeNull();
+      expect(result.success).toBe(true);
+      expect(result.output).toBe('from-input');
     });
 
     it('coerces numeric value to string', () => {
@@ -1232,7 +1232,7 @@ describe('Flow control nodes', () => {
       expect(result.output).toBe('TRUE_PATH');
     });
 
-    it('ignores ports other than true and false', () => {
+    it('still reads the legacy input port used by stored graphs', () => {
       const input = makeNode('in', 'literal_value', { value: 'fallback' });
       const mg = makeNode('mg', 'merge');
       const graph: NodeGraph = {
@@ -1240,7 +1240,7 @@ describe('Flow control nodes', () => {
         edges: [makeEdge('in', 'output', 'mg', 'input')],
       };
       const result = executeGraph(graph, emptyCtx());
-      expect(result.output).toBeNull();
+      expect(result.output).toBe('fallback');
     });
   });
 });

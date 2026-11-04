@@ -121,7 +121,7 @@ const conditionNodes: NodeDefinition[] = [
     ],
     execute: (node, inputs) => {
       const compareValue = readNumber(inputs.value ?? node.data.value, 'Value');
-      const operator = (node.data.operator ?? 'equals') as string;
+      const operator = (inputs.operator ?? node.data.operator ?? 'equals') as string; // "operator" is a legacy port
       const len = graphemes(asString(inputs.input)).length;
 
       switch (operator) {

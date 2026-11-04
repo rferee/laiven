@@ -8,8 +8,10 @@ import { MAX_PATTERN_LENGTH, MAX_STRING_LENGTH, REGEX_TIMEOUT_MS } from './limit
 // lookaheads). The script is sync and keeps JavaScript regex syntax, so stored
 // patterns with lookaround or backreferences keep working.
 //
-// Replacement runs through a callback because native `$&` and `$'` expansion
-// allocates in C++, where the timeout cannot fire (600 MB and 800 ms measured).
+// Replacement loops over exec instead of calling String.prototype.replace. Native
+// `$&` and `$'` expansion allocates in C++, where the timeout cannot fire (600 MB and
+// 800 ms measured), and a global replace buffers every match before its first
+// callback, so the output budget has to be checked one match at a time.
 const SCRIPT_SOURCE = `(function (a) {
   var re = new RegExp(a.pattern, a.flags);
   if (a.op === 'compile') return true;
@@ -62,18 +64,26 @@ const SCRIPT_SOURCE = `(function (a) {
     return out;
   }
 
-  return input.replace(re, function () {
-    var n = arguments.length;
-    var groups = typeof arguments[n - 1] === 'object' ? arguments[n - 1] : undefined;
-    var end = groups === undefined ? n : n - 1;
-    var match = arguments[0];
-    var result = isPlain
-      ? template
-      : expand(match, Array.prototype.slice.call(arguments, 1, end - 2), arguments[end - 2], groups);
+  var fullUnicode = re.unicode || re.unicodeSets;
+  var out = '';
+  var next = 0;
+  for (;;) {
+    var m = re.exec(input);
+    if (m === null) break;
+    var match = m[0];
+    var result = isPlain ? template : expand(match, m.slice(1), m.index, m.groups);
     total += result.length - match.length;
     if (total > max) tooLong();
-    return result;
-  });
+    out += input.slice(next, m.index) + result;
+    next = m.index + match.length;
+    if (!re.global) break;
+    if (match === '') {
+      var at = re.lastIndex;
+      var code = fullUnicode && at < input.length ? input.codePointAt(at) : 0;
+      re.lastIndex = at + (code > 0xffff ? 2 : 1);
+    }
+  }
+  return out + input.slice(next);
 })(args)`;
 
 interface RegexCall {
@@ -96,7 +106,7 @@ export class RegexTimeoutError extends Error {
   }
 }
 
-/** Unicode mode is always on: without it `\p{L}` silently never matches and astral letters split. */
+/** Without Unicode mode `\p{L}` silently never matches and astral letters split, so it is on by default. */
 function withUnicodeFlag(flags: string): string {
   return /[uv]/.test(flags) ? flags : `${flags}u`;
 }
@@ -134,17 +144,16 @@ function execute(call: RegexCall, timeoutMs: number): unknown {
   const pattern = call.pattern.normalize('NFC');
   const unicodeFlags = withUnicodeFlag(flags);
 
-  try {
+  if (unicodeFlags === flags || compiles(pattern, unicodeFlags) || !compiles(pattern, flags)) {
     return run({ ...call, pattern, flags: unicodeFlags }, timeoutMs);
-  } catch (err) {
-    // A pattern that is only invalid because of the Unicode mode we added (\- for
-    // example) gets an explanation, since it looks fine to whoever wrote it.
-    if (err instanceof RegexTimeoutError || unicodeFlags === flags
-      || compiles(pattern, unicodeFlags) || !compiles(pattern, flags)) {
-      throw err;
-    }
-    throw new Error(`${(err as Error).message}. Patterns run in Unicode mode, where only syntax characters may be escaped`);
   }
+  // Stored patterns with loose escapes such as \- are only invalid in the Unicode mode
+  // added here, so they keep their original meaning. A pattern asking for Unicode
+  // syntax would silently never match without it, so that is an error instead.
+  if (/\\[pP]\{|\\u\{/.test(pattern)) {
+    throw new Error('Invalid regular expression: uses Unicode syntax together with an escape that Unicode mode rejects');
+  }
+  return run({ ...call, pattern }, timeoutMs);
 }
 
 /** Throws when the pattern or flags cannot be compiled. For checking a graph at save time. */

@@ -208,15 +208,27 @@ export async function authRoutes(app: FastifyInstance) {
 
     const { rawKey, keyHash, keyPrefix } = generateApiKey();
 
-    const [key] = await db.insert(apiKeys).values({
-      userId: request.userId!,
-      name,
-      keyHash,
-      keyPrefix,
-      projectId: projectId ?? null,
-      role: role ?? null,
-      expiresAt,
-    }).returning();
+    // A password change revokes all keys in one transaction. Locking the user row and
+    // rechecking the epoch stops a request that authenticated before that change from
+    // adding a key after it.
+    const key = await db.transaction(async (tx) => {
+      const [current] = await tx.select({ sessionEpoch: users.sessionEpoch })
+        .from(users)
+        .where(and(eq(users.id, request.userId!), isNull(users.deletedAt)))
+        .for('update');
+      if (!current || current.sessionEpoch !== request.authUser!.sessionEpoch) throw unauthorized();
+
+      const [created] = await tx.insert(apiKeys).values({
+        userId: request.userId!,
+        name,
+        keyHash,
+        keyPrefix,
+        projectId: projectId ?? null,
+        role: role ?? null,
+        expiresAt,
+      }).returning();
+      return created;
+    });
 
     return {
       id: key.id,

@@ -2,21 +2,36 @@ ALTER TABLE "users" DROP CONSTRAINT "users_email_unique";--> statement-breakpoin
 -- Emails become case-insensitive. Active accounts that differ only by case or
 -- surrounding whitespace cannot share the new unique index, and merging accounts
 -- is not safe to do automatically. The instance admin (then the oldest account)
--- keeps the address; the others stay intact under "duplicate-<id>-<address>",
+-- keeps the address; the others stay intact under "duplicate-<id>-<n>-<address>",
 -- which an administrator can see in the user list and correct.
-WITH ranked AS (
-  SELECT id, row_number() OVER (
-    PARTITION BY lower(btrim(email))
-    ORDER BY (role = 'instance_admin') DESC, created_at ASC, id ASC
-  ) AS position
-  FROM users
-  WHERE deleted_at IS NULL
-)
-UPDATE users
-SET email = left('duplicate-' || left(users.id::text, 8) || '-' || lower(btrim(users.email)), 255),
-    updated_at = now()
-FROM ranked
-WHERE ranked.id = users.id AND ranked.position > 1;--> statement-breakpoint
+DO $$
+DECLARE
+  account record;
+  attempt integer;
+  candidate text;
+BEGIN
+  FOR account IN
+    SELECT ranked.id, ranked.address FROM (
+      SELECT id, lower(btrim(email)) AS address, row_number() OVER (
+        PARTITION BY lower(btrim(email))
+        ORDER BY (role = 'instance_admin') DESC, created_at ASC, id ASC
+      ) AS position
+      FROM users
+      WHERE deleted_at IS NULL
+    ) AS ranked
+    WHERE ranked.position > 1
+  LOOP
+    attempt := 0;
+    LOOP
+      candidate := left('duplicate-' || account.id::text || '-' || attempt || '-' || account.address, 255);
+      EXIT WHEN NOT EXISTS (
+        SELECT 1 FROM users WHERE deleted_at IS NULL AND lower(btrim(email)) = candidate
+      );
+      attempt := attempt + 1;
+    END LOOP;
+    UPDATE users SET email = candidate, updated_at = now() WHERE id = account.id;
+  END LOOP;
+END $$;--> statement-breakpoint
 UPDATE users SET email = lower(btrim(email)) WHERE email <> lower(btrim(email));--> statement-breakpoint
 DROP INDEX "pm_project_user_idx";--> statement-breakpoint
 ALTER TABLE "users" ADD COLUMN "session_epoch" integer DEFAULT 0 NOT NULL;--> statement-breakpoint

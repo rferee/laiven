@@ -7,6 +7,12 @@ import { assertValidRegex } from './safe-regex.js';
 const MAX_REPORTED_ISSUES = 20;
 /** Node types whose executors read input_N handles besides their declared ports. */
 const VARIADIC_NODE_TYPES = new Set(['and', 'or', 'concatenate']);
+/** Undeclared ports that executors still read, because stored graphs may use them. */
+const LEGACY_INPUTS: Record<string, string[]> = {
+  return_builder: ['input'],
+  merge: ['input'],
+  length_compare: ['operator'],
+};
 
 export interface AnalyzedGraph {
   nodes: Map<string, GraphNode>;
@@ -120,6 +126,7 @@ export function validateGraph(graph: unknown, options: { kind?: 'rule' | 'builde
     const edges = incoming.get(node.id)!;
     for (const edge of edges) {
       const declared = definition.inputs.some(port => port.id === edge.targetHandle)
+        || LEGACY_INPUTS[node.type]?.includes(edge.targetHandle)
         || (VARIADIC_NODE_TYPES.has(node.type) && isVariadicHandle(edge.targetHandle));
       if (!declared) {
         errors.push({

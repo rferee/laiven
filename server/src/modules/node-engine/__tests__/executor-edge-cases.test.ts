@@ -267,10 +267,10 @@ describe('replace_pattern edge cases', () => {
     expect(result.value).toBe('bonana');
   });
 
-  it('empty flags mean the same as unset flags', () => {
+  it('explicitly empty flags replace only the first match, as stored graphs expect', () => {
     const graph = buildReplaceGraph('a', 'o', 'banana', '');
     const result = executeBuilder(graph, emptyCtx());
-    expect(result.value).toBe('bonono');
+    expect(result.value).toBe('bonana');
   });
 
   it('invalid regex pattern is an evaluation error, not an unchanged string', () => {
