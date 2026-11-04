@@ -141,10 +141,11 @@ export async function authRoutes(app: FastifyInstance) {
     preHandler: [requireAuth],
   }, async (request) => toPublicUser(request.authUser!));
 
-  // Update own profile (display name and/or password)
+  // Update own profile (display name and/or password). Needs a session, like key
+  // management: the profile is the account itself, not something a key acts on.
   app.patch('/api/v1/auth/profile', {
     schema: { tags: ['Auth'] },
-    preHandler: [requireAuth],
+    preHandler: [requireSession],
   }, async (request) => {
     const body = profileBody.parse(request.body);
     const user = request.authUser!;
@@ -176,9 +177,7 @@ export async function authRoutes(app: FastifyInstance) {
       return row;
     });
 
-    if (request.authMethod === 'session') {
-      await establishSession(request, updated);
-    }
+    await establishSession(request, updated);
     return toPublicUser(updated);
   });
 

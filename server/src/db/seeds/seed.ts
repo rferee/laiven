@@ -31,7 +31,8 @@ function uid(): string {
 }
 
 export async function main({ reset = false }: { reset?: boolean } = {}) {
-  if (process.env.NODE_ENV === 'production') {
+  // env.NODE_ENV, not process.env: an unset NODE_ENV means production rules.
+  if (env.NODE_ENV === 'production') {
     throw new Error('Seed script must not be run in production');
   }
 
@@ -39,7 +40,7 @@ export async function main({ reset = false }: { reset?: boolean } = {}) {
 
   if (reset) {
     // Tests only ever reset a database that is disposable by name.
-    if (process.env.NODE_ENV === 'test') {
+    if (env.NODE_ENV === 'test') {
       assertDisposableDatabaseUrl(env.DATABASE_URL);
       const [{ name }] = await db.execute<{ name: string }>(sql`SELECT current_database() AS name`);
       assertDisposableConnection(name);

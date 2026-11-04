@@ -106,7 +106,11 @@ export async function buildApp() {
   app.setErrorHandler(errorHandler);
   app.setNotFoundHandler(notFoundHandler);
 
-  await app.register(cors, { origin: env.CLIENT_URL, credentials: true });
+  await app.register(cors, {
+    origin: env.CLIENT_URL,
+    credentials: true,
+    methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
+  });
 
   // The session must be loaded before rate limiting so limits can be per user. Hooks
   // added with addHook run before the rate limiter's per-route hook.
@@ -191,10 +195,11 @@ async function registerApiDocs(app: FastifyInstance) {
           '  session.',
           '- **API key** — intended for programmatic access. Send the key in the',
           '  `X-API-Key` header on every request. Keys are managed under',
-          '  `/api/v1/auth/api-keys`, which requires a session. A key has the full access',
-          '  of its owner unless it is scoped to a single project and role, and it can have',
-          '  an optional expiry. Changing the password revokes all of the account\'s API keys',
-          '  and ends its other sessions.',
+          '  `/api/v1/auth/api-keys`, which requires a session, as does changing your',
+          '  profile. A key has the full access of its owner unless it is scoped to a single',
+          '  project and role: then it sees only that project, at no more than that role or',
+          '  its owner\'s, whichever is lower. A key can have an optional expiry. Changing the',
+          '  password revokes all of the account\'s API keys and ends its other sessions.',
           '',
           'On a fresh install with no users, `GET /api/v1/auth/setup-status` reports',
           '`needsSetup: true` and `POST /api/v1/auth/setup` creates the initial instance',

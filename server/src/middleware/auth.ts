@@ -59,7 +59,16 @@ async function authenticateSession(request: FastifyRequest): Promise<User | null
   return null;
 }
 
-async function findApiKey(rawKey: string): Promise<ApiKey | null> {
+/** Bookkeeping on a key. Its failure must not turn an authorized request into a 500. */
+async function updateApiKeyQuietly(request: FastifyRequest, id: string, values: Partial<ApiKey>): Promise<void> {
+  try {
+    await db.update(apiKeys).set(values).where(eq(apiKeys.id, id));
+  } catch (err) {
+    request.log.warn({ err }, 'Could not update API key bookkeeping');
+  }
+}
+
+async function findApiKey(request: FastifyRequest, rawKey: string): Promise<ApiKey | null> {
   const keyHash = hashApiKey(rawKey);
   const [key] = await db.select().from(apiKeys).where(eq(apiKeys.keyHash, keyHash));
   if (key) return key;
@@ -72,7 +81,7 @@ async function findApiKey(rawKey: string): Promise<ApiKey | null> {
   ));
   for (const legacy of legacyKeys) {
     if (await bcrypt.compare(rawKey, legacy.keyHash)) {
-      await db.update(apiKeys).set({ keyHash }).where(eq(apiKeys.id, legacy.id));
+      await updateApiKeyQuietly(request, legacy.id, { keyHash });
       return legacy;
     }
   }
@@ -83,7 +92,7 @@ async function authenticateApiKey(request: FastifyRequest): Promise<{ user: User
   const rawKey = request.headers['x-api-key'];
   if (typeof rawKey !== 'string' || rawKey.length === 0 || rawKey.length > MAX_API_KEY_LENGTH) return null;
 
-  const key = await findApiKey(rawKey);
+  const key = await findApiKey(request, rawKey);
   if (!key || (key.expiresAt && key.expiresAt.getTime() <= Date.now())) return null;
 
   const user = await findActiveUser(key.userId);
@@ -91,7 +100,7 @@ async function authenticateApiKey(request: FastifyRequest): Promise<{ user: User
 
   const now = new Date();
   if (!key.lastUsedAt || now.getTime() - key.lastUsedAt.getTime() >= LAST_USED_WRITE_INTERVAL_MS) {
-    await db.update(apiKeys).set({ lastUsedAt: now }).where(eq(apiKeys.id, key.id));
+    await updateApiKeyQuietly(request, key.id, { lastUsedAt: now });
   }
   return { user, key };
 }
@@ -120,7 +129,10 @@ export async function requireAuth(request: FastifyRequest, _reply: FastifyReply)
   throw unauthorized();
 }
 
-/** For managing credentials: a leaked API key must not be able to mint more keys. */
+/**
+ * For managing the account and its credentials: a leaked API key must not be able to
+ * mint more keys or change the profile.
+ */
 export async function requireSession(request: FastifyRequest, reply: FastifyReply) {
   await requireAuth(request, reply);
   if (request.authMethod !== 'session') {
@@ -140,6 +152,11 @@ export async function requireInstanceAdmin(request: FastifyRequest, reply: Fasti
 }
 
 const ROLE_RANK = { project_admin: 3, editor: 2, viewer: 1 } as const;
+
+/** A scoped key caps what its owner can do in a project and never adds to it. */
+export function capProjectRole(ownerRole: ProjectRole, scope: FastifyRequest['apiKeyScope']): ProjectRole {
+  return scope?.role && ROLE_RANK[scope.role] < ROLE_RANK[ownerRole] ? scope.role : ownerRole;
+}
 
 /**
  * Guard for routes under /projects/:projectId. A missing or soft-deleted project is
@@ -179,12 +196,11 @@ export function requireProjectAccess(minRole: ProjectRole) {
       throw forbidden('No access to this project');
     }
 
-    // A scoped key caps what its owner can do here and never adds to it. A key
-    // bound to a project without a role grants nothing.
+    // A key bound to a project without a role grants nothing.
     if (scope?.projectId && !scope.role) {
       throw forbidden(`API key role insufficient; requires ${minRole}`);
     }
-    const role = scope?.role && ROLE_RANK[scope.role] < ROLE_RANK[ownerRole] ? scope.role : ownerRole;
+    const role = capProjectRole(ownerRole, scope);
 
     if (ROLE_RANK[role] < ROLE_RANK[minRole]) {
       throw forbidden(`Requires ${minRole} access or higher`);

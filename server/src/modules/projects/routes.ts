@@ -3,7 +3,7 @@ import { eq, and, asc, ilike, isNull, inArray, notExists, or, sql } from 'drizzl
 import { z } from 'zod';
 import { db } from '../../db/connection.js';
 import { projects, projectMembers, users, words } from '../../db/schema/index.js';
-import { requireAuth, requireInstanceAdmin, requireProjectAccess } from '../../middleware/auth.js';
+import { capProjectRole, requireAuth, requireInstanceAdmin, requireProjectAccess } from '../../middleware/auth.js';
 import { conflict, isUniqueViolation, notFound } from '../../utils/errors.js';
 import type { Transaction } from '../../utils/project-scope.js';
 import { escapeLike, limitQuery, projectParams, requiredString, uuid } from '../../utils/validation.js';
@@ -84,11 +84,18 @@ export async function projectRoutes(app: FastifyInstance) {
     schema: { tags: ['Projects'] },
     preHandler: [requireAuth],
   }, async (request) => {
+    // A key scoped to a project sees only that project, whoever owns it.
+    const scope = request.apiKeyScope;
+    const scopedProjectId = scope?.projectId ?? undefined;
+
     if (request.userRole === 'instance_admin') {
       // Instance admins see all projects
       const allProjects = await db.select()
         .from(projects)
-        .where(isNull(projects.deletedAt))
+        .where(and(
+          isNull(projects.deletedAt),
+          scopedProjectId ? eq(projects.id, scopedProjectId) : undefined,
+        ))
         .orderBy(asc(sql`lower(${projects.name})`), asc(projects.id));
 
       return { items: await withWordActivity(allProjects) };
@@ -97,7 +104,10 @@ export async function projectRoutes(app: FastifyInstance) {
     // Regular users see only their projects
     const memberships = await db.select({ projectId: projectMembers.projectId, role: projectMembers.role })
       .from(projectMembers)
-      .where(eq(projectMembers.userId, request.userId!));
+      .where(and(
+        eq(projectMembers.userId, request.userId!),
+        scopedProjectId ? eq(projectMembers.projectId, scopedProjectId) : undefined,
+      ));
 
     if (memberships.length === 0) return { items: [] };
 
@@ -111,10 +121,11 @@ export async function projectRoutes(app: FastifyInstance) {
       .orderBy(asc(sql`lower(${projects.name})`), asc(projects.id));
 
     const withActivity = await withWordActivity(userProjects);
+    const roleByProject = new Map(memberships.map(m => [m.projectId, m.role]));
     return {
       items: withActivity.map(p => ({
         ...p,
-        role: memberships.find(m => m.projectId === p.id)?.role,
+        role: capProjectRole(roleByProject.get(p.id)!, scope),
       })),
     };
   });

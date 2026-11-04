@@ -110,18 +110,11 @@ function describeError(error: FastifyError | Error): { status: number; body: Api
   return { status: 500, body: { error: 'Internal Server Error', code: 'INTERNAL_ERROR' } };
 }
 
-const SENSITIVE_FIELDS = ['password', 'currentPassword', 'newPassword'];
-
-function redactBody(body: unknown): unknown {
-  if (!body || typeof body !== 'object') return body;
-  const redacted = { ...(body as Record<string, unknown>) };
-  for (const key of SENSITIVE_FIELDS) {
-    if (key in redacted) redacted[key] = '[REDACTED]';
-  }
-  return redacted;
-}
-
-/** Central error handler. Internal details go to the log and never to the client. */
+/**
+ * Central error handler. Internal details go to the log and never to the client.
+ * Request bodies stay out of the log: a password can sit anywhere in one, or be all
+ * of it when JSON is sent as text/plain.
+ */
 export function errorHandler(error: FastifyError | Error, request: FastifyRequest, reply: FastifyReply) {
   const { status, body } = describeError(error);
   if (status >= 500) {
@@ -130,7 +123,8 @@ export function errorHandler(error: FastifyError | Error, request: FastifyReques
       method: request.method,
       url: request.url,
       params: request.params,
-      body: redactBody(request.body),
+      contentType: request.headers['content-type'],
+      contentLength: request.headers['content-length'],
     }, `${request.method} ${request.url} failed: ${error.message}`);
   } else {
     request.log.info({ status, code: body.code, pgCode: pgErrorCode(error) }, `${request.method} ${request.url}: ${body.error}`);
