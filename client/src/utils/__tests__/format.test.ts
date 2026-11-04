@@ -1,14 +1,31 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { formatDate, formatDateTime, formatRelative, nameInitial } from '@/utils/format';
 
+// The formatters follow the browser's language, so exact output needs a fixed one.
+function pinLocale(locale: string) {
+  const { DateTimeFormat, RelativeTimeFormat } = Intl;
+  vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(
+    ((_locale: unknown, options?: Intl.DateTimeFormatOptions) => new DateTimeFormat(locale, options)) as never,
+  );
+  vi.spyOn(Intl, 'RelativeTimeFormat').mockImplementation(
+    ((_locale: unknown, options?: Intl.RelativeTimeFormatOptions) => new RelativeTimeFormat(locale, options)) as never,
+  );
+}
+
 describe('formatDate', () => {
-  it('formats a valid ISO date string', () => {
-    const result = formatDate('2026-04-05T12:00:00Z');
-    // The result depends on locale, but should contain the year and some
-    // month representation. Check for the year at minimum.
-    expect(result).toContain('2026');
-    // Should also contain some form of "Apr" or "April" or locale equivalent
-    expect(result.length).toBeGreaterThan(0);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('formats a valid ISO date string with its day, month and year', () => {
+    pinLocale('en-US');
+    // Midday local time, so that the day doesn't depend on where the test runs.
+    expect(formatDate(new Date(2026, 3, 5, 12).toISOString())).toBe('Apr 5, 2026');
+  });
+
+  it('follows the locale', () => {
+    pinLocale('de-DE');
+    expect(formatDate(new Date(2026, 3, 5, 12))).toBe('5. Apr. 2026');
   });
 
   it('returns empty string for null', () => {
@@ -25,22 +42,21 @@ describe('formatDate', () => {
   });
 
   it('formats a Date object', () => {
-    const date = new Date('2025-12-25T00:00:00Z');
-    const result = formatDate(date);
-    expect(result).toContain('2025');
-    expect(result.length).toBeGreaterThan(0);
+    pinLocale('en-US');
+    expect(formatDate(new Date(2025, 11, 25, 12))).toBe('Dec 25, 2025');
   });
 });
 
 // formatDateTime is exported but not imported in production code
 describe('formatDateTime', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('includes time in output', () => {
-    // Use a time that would show up clearly: 2:30 PM UTC
-    const result = formatDateTime('2026-04-05T14:30:00Z');
-    expect(result).toContain('2026');
-    // Should contain some time component — look for a colon which separates
-    // hours and minutes in virtually all locales
-    expect(result).toMatch(/\d+:\d+/);
+    pinLocale('en-US');
+    const result = formatDateTime(new Date(2026, 3, 5, 14, 30));
+    expect(result).toMatch(/^Apr 5, 2026.*2:30\sPM$/);
   });
 
   it('returns empty string for null', () => {
@@ -57,26 +73,38 @@ describe('formatRelative', () => {
     vi.restoreAllMocks();
   });
 
-  it('returns relative time for recent dates', () => {
-    // Mock Date.now to a fixed point, then pass a date 5 minutes ago
-    const now = new Date('2026-04-05T12:00:00Z').getTime();
-    vi.spyOn(Date, 'now').mockReturnValue(now);
+  // Offsets from a fixed "now" at midday, so calendar days don't depend on where this runs.
+  const NOW = new Date(2026, 3, 15, 12).getTime();
+  const ago = (ms: number) => new Date(NOW - ms);
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+  const HOUR = 60 * MINUTE;
+  const DAY = 24 * HOUR;
 
-    const fiveMinutesAgo = new Date('2026-04-05T11:55:00Z').toISOString();
-    const result = formatRelative(fiveMinutesAgo);
-    // Weak assertion — only verifies output is non-empty and relative (not absolute date)
-    expect(result.length).toBeGreaterThan(0);
-    // Should NOT be a formatted absolute date (which would contain "2026")
-    expect(result).not.toContain('2026');
+  it.each([
+    [0, 'just now'],
+    [30 * SECOND, 'just now'],
+    [44 * SECOND, 'just now'],
+    [-30 * SECOND, 'just now'],
+    [45 * SECOND, '1 minute ago'],
+    [5 * MINUTE, '5 minutes ago'],
+    [-5 * MINUTE, 'in 5 minutes'],
+    [3 * HOUR, '3 hours ago'],
+    [-3 * HOUR, 'in 3 hours'],
+    [DAY, 'yesterday'],
+    [-DAY, 'tomorrow'],
+    [3 * DAY, '3 days ago'],
+  ])('%i ms ago reads "%s"', (offset, expected) => {
+    pinLocale('en-US');
+    vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    expect(formatRelative(ago(offset))).toBe(expected);
   });
 
-  it('returns "just now" equivalent for very recent dates', () => {
-    const now = new Date('2026-04-05T12:00:00Z').getTime();
-    vi.spyOn(Date, 'now').mockReturnValue(now);
-
-    const justNow = new Date('2026-04-05T12:00:00Z').toISOString();
-    expect(formatRelative(justNow)).toBe('just now');
-    expect(formatRelative(new Date('2026-04-05T11:59:30Z'))).toBe('just now');
+  it('says "just now" in any locale, as Intl has no such wording for seconds', () => {
+    pinLocale('de-DE');
+    vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    expect(formatRelative(ago(30 * SECOND))).toBe('just now');
+    expect(formatRelative(ago(5 * MINUTE))).toBe('vor 5 Minuten');
   });
 
   it('uses hours rather than "yesterday" within the same calendar day', () => {
@@ -89,14 +117,10 @@ describe('formatRelative', () => {
   });
 
   it('falls back to formatDate for old dates', () => {
-    const now = new Date('2026-04-05T12:00:00Z').getTime();
-    vi.spyOn(Date, 'now').mockReturnValue(now);
-
+    vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 3, 5, 12).getTime());
+    pinLocale('en-US');
     // 60 days ago — well beyond the 30 day threshold
-    const oldDate = new Date('2026-02-04T12:00:00Z').toISOString();
-    const result = formatRelative(oldDate);
-    // Should fall back to formatDate, which includes "2026"
-    expect(result).toContain('2026');
+    expect(formatRelative(new Date(2026, 1, 4, 12))).toBe('Feb 4, 2026');
   });
 
   it('returns empty string for null', () => {
