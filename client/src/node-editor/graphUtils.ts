@@ -63,12 +63,12 @@ export function serializeGraph(nodes: Node[], edges: Edge[]): NodeGraph {
       position: n.position,
       data: Object.fromEntries(Object.entries(n.data ?? {}).filter(([k]) => !k.startsWith('_'))),
     })),
-    // A stored edge with no handle stays that way, so the server reports it as broken
-    // instead of it silently being connected to a port that may not exist.
+    // A stored edge with no source handle means the output port, on the server too, which
+    // reports it if the node has none. An empty handle would be refused on any node.
     edges: edges.map((e) => ({
       id: e.id,
       source: e.source,
-      sourceHandle: e.sourceHandle ?? '',
+      sourceHandle: e.sourceHandle ?? 'output',
       target: e.target,
       targetHandle: e.targetHandle ?? '',
     })),

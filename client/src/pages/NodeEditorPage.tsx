@@ -26,6 +26,7 @@ import { useNodeTypes } from '@/node-editor/useNodeTypes';
 import {
   clearGraphDraft,
   graphDraftKey,
+  hasMapDrafts,
   readGraphDraft,
   writeGraphDraft,
   type GraphDraft,
@@ -137,6 +138,12 @@ function EditorLoader({ projectId, kind, entityId }: { projectId: string; kind: 
   );
 }
 
+interface EditorState {
+  graph: NodeGraph;
+  dirty: boolean;
+  mapDrafts: Record<string, string>;
+}
+
 function LoadedEditor({
   projectId,
   kind,
@@ -190,10 +197,10 @@ function LoadedEditor({
     if (!canAdminister) return null;
     const stored = readGraphDraft(draftKey);
     const saved = serializeGraph(initialGraph.nodes, initialGraph.edges);
-    if (stored && graphFingerprint(stored.graph) === graphFingerprint(saved)) return null;
+    if (stored && graphFingerprint(stored.graph) === graphFingerprint(saved) && !hasMapDrafts(stored)) return null;
     return stored;
   });
-  const latest = useRef<{ graph: NodeGraph; dirty: boolean } | null>(null);
+  const latest = useRef<EditorState | null>(null);
   const draftTimer = useRef<number | undefined>(undefined);
   const draftsPaused = useRef(false);
   draftsPaused.current = pendingDraft !== null || !canAdminister;
@@ -203,14 +210,19 @@ function LoadedEditor({
     const state = latest.current;
     if (!state || draftsPaused.current) return;
     if (state.dirty) {
-      writeGraphDraft(draftKey, { graph: state.graph, baseUpdatedAt: baseUpdatedAt.current, savedAt: Date.now() });
+      writeGraphDraft(draftKey, {
+        graph: state.graph,
+        mapDrafts: state.mapDrafts,
+        baseUpdatedAt: baseUpdatedAt.current,
+        savedAt: Date.now(),
+      });
     } else {
       clearGraphDraft(draftKey);
     }
   }, [draftKey]);
 
   const handleEditorState = useCallback(
-    (state: { graph: NodeGraph; dirty: boolean }) => {
+    (state: EditorState) => {
       latest.current = state;
       setDirty(state.dirty);
       window.clearTimeout(draftTimer.current);
@@ -239,7 +251,7 @@ function LoadedEditor({
 
   const restoreDraft = () => {
     if (!pendingDraft) return;
-    editorRef.current?.loadGraph(pendingDraft.graph);
+    editorRef.current?.loadGraph(pendingDraft.graph, pendingDraft.mapDrafts);
     // Measured from where the draft started, so a newer saved graph is still a conflict at save.
     baseUpdatedAt.current = pendingDraft.baseUpdatedAt;
     setPendingDraft(null);

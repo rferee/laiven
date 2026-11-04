@@ -1,4 +1,4 @@
-import { memo, useCallback } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import { Handle, Position, useStore, type NodeProps, type ReactFlowState } from '@xyflow/react';
 import { Paper, Text, Stack, Badge, Group, Tooltip } from '@mantine/core';
 import { useNodeTypes } from './useNodeTypes';
@@ -19,16 +19,22 @@ const portTypeColors: Record<string, string> = {
   array: '#8880F0',    // atlantis
 };
 
+const UNDECLARED_PORT_NOTE = 'A saved connection to a port this node no longer lists.';
+const UNDECLARED_PORT_STYLE = {
+  width: 10,
+  height: 10,
+  background: '#868e96',
+  border: '2px solid white',
+  top: 'auto',
+};
+
 interface CustomNodeData {
   [key: string]: unknown;
   _traceStep?: TraceStep;
 }
 
-/**
- * A saved node whose type the server no longer has. Its edges get handles here so they
- * are drawn and can be deleted, rather than being invisible but still saved.
- */
-function UnknownNode({ id, type, selected }: { id: string; type: string; selected?: boolean }) {
+/** The handles this node's edges use, as `target:<id>` and `source:<id>`. */
+function useEdgeHandles(id: string): string[] {
   const handles = useStore(
     useCallback(
       (state: ReactFlowState) =>
@@ -43,7 +49,22 @@ function UnknownNode({ id, type, selected }: { id: string; type: string; selecte
       [id],
     ),
   );
+  return useMemo(() => JSON.parse(handles) as string[], [handles]);
+}
 
+/**
+ * A saved node whose type the server no longer has. Its edges get handles here so they
+ * are drawn and can be deleted, rather than being invisible but still saved.
+ */
+function UnknownNode({
+  type,
+  selected,
+  handles,
+}: {
+  type: string;
+  selected?: boolean;
+  handles: string[];
+}) {
   return (
     <Paper
       p="xs"
@@ -56,7 +77,7 @@ function UnknownNode({ id, type, selected }: { id: string; type: string; selecte
       <Text size="xs" c="dimmed">
         The server has no such node. Delete it to save this graph.
       </Text>
-      {(JSON.parse(handles) as string[]).map((handle) => {
+      {handles.map((handle) => {
         const [side, ...rest] = handle.split(':');
         const isTarget = side === 'target';
         return (
@@ -76,10 +97,22 @@ function CustomNode({ id, data, type, selected }: NodeProps & { type: string }) 
   const { getNodeTypeInfo } = useNodeTypes();
   const nodeInfo = getNodeTypeInfo(type);
   const traceStep = (data as CustomNodeData)?._traceStep as TraceStep | undefined;
+  const edgeHandles = useEdgeHandles(id);
 
   if (!nodeInfo) {
-    return <UnknownNode id={id} type={type} selected={selected} />;
+    return <UnknownNode type={type} selected={selected} handles={edgeHandles} />;
   }
+
+  // Stored graphs can use ports the node no longer lists, such as older input names. Those
+  // edges still run, so they get a port too, to be drawn and to be deleted. An edge with no
+  // handle attaches to the node's first port and needs none.
+  const undeclaredPorts = (side: 'target' | 'source', declared: Array<{ id: string }>) =>
+    edgeHandles
+      .filter((handle) => handle.startsWith(`${side}:`))
+      .map((handle) => handle.slice(side.length + 1))
+      .filter((port) => port && !declared.some((known) => known.id === port));
+  const undeclaredInputs = undeclaredPorts('target', nodeInfo.inputs);
+  const undeclaredOutputs = undeclaredPorts('source', nodeInfo.outputs);
 
   const categoryColor = colorOfCategory(nodeInfo.category);
 
@@ -231,6 +264,21 @@ function CustomNode({ id, data, type, selected }: NodeProps & { type: string }) 
               </Tooltip>
             </Group>
           ))}
+          {undeclaredInputs.map((port) => (
+            <Group key={port} gap={4} style={{ position: 'relative' }}>
+              <Handle
+                type="target"
+                position={Position.Left}
+                id={port}
+                style={{ ...UNDECLARED_PORT_STYLE, left: -15 }}
+              />
+              <Tooltip label={UNDECLARED_PORT_NOTE} position="left" withArrow>
+                <Text size="xs" c="dimmed" fs="italic">
+                  {port}
+                </Text>
+              </Tooltip>
+            </Group>
+          ))}
           {nodeInfo.outputs.map((port) => (
             <Group
               key={port.id}
@@ -255,6 +303,21 @@ function CustomNode({ id, data, type, selected }: NodeProps & { type: string }) 
                   right: -15,
                   top: 'auto',
                 }}
+              />
+            </Group>
+          ))}
+          {undeclaredOutputs.map((port) => (
+            <Group key={port} gap={4} justify="flex-end" style={{ position: 'relative' }}>
+              <Tooltip label={UNDECLARED_PORT_NOTE} position="right" withArrow>
+                <Text size="xs" c="dimmed" fs="italic">
+                  {port}
+                </Text>
+              </Tooltip>
+              <Handle
+                type="source"
+                position={Position.Right}
+                id={port}
+                style={{ ...UNDECLARED_PORT_STYLE, right: -15 }}
               />
             </Group>
           ))}

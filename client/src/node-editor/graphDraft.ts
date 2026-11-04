@@ -7,6 +7,8 @@ import type { NodeGraph } from './types';
  */
 export interface GraphDraft {
   graph: NodeGraph;
+  /** Text in map fields that isn't valid yet, so it isn't in the graph. */
+  mapDrafts?: Record<string, string>;
   /** `updatedAt` of the saved copy this draft started from. */
   baseUpdatedAt: string;
   savedAt: number;
@@ -14,6 +16,10 @@ export interface GraphDraft {
 
 export function graphDraftKey(userId: string | undefined, kind: string, entityId: string): string {
   return `laiven:graph-draft:${userId ?? 'anonymous'}:${kind}:${entityId}`;
+}
+
+export function hasMapDrafts(draft: GraphDraft): boolean {
+  return Object.keys(draft.mapDrafts ?? {}).length > 0;
 }
 
 export function readGraphDraft(key: string): GraphDraft | null {

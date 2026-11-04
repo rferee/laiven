@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Stack,
   Text,
@@ -98,6 +98,15 @@ export function TestPanel({
     });
   };
 
+  // A response can arrive after the panel closed, and its trace would land on the canvas.
+  const closed = useRef(false);
+  useEffect(() => {
+    closed.current = false;
+    return () => {
+      closed.current = true;
+    };
+  }, []);
+
   const handleRun = async () => {
     const revision = graphRevision;
     setRunning(true);
@@ -113,7 +122,7 @@ export function TestPanel({
         ...(Object.keys(derivativeValues).length > 0 ? { derivativeValues } : {}),
       });
       setResult({ ...res, revision });
-      onTraceUpdate(res.trace ?? [], revision);
+      if (!closed.current) onTraceUpdate(res.trace ?? [], revision);
     } catch (err) {
       // The request failed: nothing ran, which isn't a FAIL or an empty value.
       const info = parseApiError(err, 'The test could not be run. Please try again.');

@@ -36,7 +36,7 @@ import type { NodeGraph, TraceStep, EditorMode, NodeTypeInfo } from './types';
 export interface NodeGraphEditorHandle {
   save: () => void;
   /** Replaces the canvas, such as with a restored draft. What counts as saved is unchanged. */
-  loadGraph: (graph: NodeGraph) => void;
+  loadGraph: (graph: NodeGraph, mapDrafts?: Record<string, string>) => void;
   /** The server now holds this graph, so unsaved changes are measured against it. */
   markSaved: (graph: NodeGraph) => void;
   focusNode: (nodeId: string) => void;
@@ -53,7 +53,7 @@ interface NodeGraphEditorProps {
   testOpen: boolean;
   onSave: (graph: NodeGraph) => void;
   onTest: (input: GraphTestInput & { graph: NodeGraph }) => Promise<GraphTestResult>;
-  onStateChange?: (state: { graph: NodeGraph; dirty: boolean }) => void;
+  onStateChange?: (state: { graph: NodeGraph; dirty: boolean; mapDrafts: Record<string, string> }) => void;
 }
 
 function toFlowNodes(graph: NodeGraph): Node[] {
@@ -107,8 +107,8 @@ export const NodeGraphEditor = forwardRef<NodeGraphEditorHandle, NodeGraphEditor
   const graphRef = useRef(graph);
   graphRef.current = graph;
   useEffect(() => {
-    stateListener.current?.({ graph: graphRef.current, dirty });
-  }, [fingerprint, dirty]);
+    stateListener.current?.({ graph: graphRef.current, dirty, mapDrafts });
+  }, [fingerprint, dirty, mapDrafts]);
 
   // Results belong to the graph that produced them and to an open panel.
   useEffect(() => {
@@ -118,12 +118,13 @@ export const NodeGraphEditor = forwardRef<NodeGraphEditorHandle, NodeGraphEditor
     if (!testOpen) setTrace([]);
   }, [testOpen]);
 
-  const handleTraceUpdate = useCallback(
-    (next: TraceStep[], runRevision: string) => {
-      setTrace(runRevision === revision ? next : []);
-    },
-    [revision],
-  );
+  // Read through a ref: a response arrives in the callback its run started with, and the
+  // graph may have changed since.
+  const revisionRef = useRef(revision);
+  revisionRef.current = revision;
+  const handleTraceUpdate = useCallback((next: TraceStep[], runRevision: string) => {
+    setTrace(runRevision === revisionRef.current ? next : []);
+  }, []);
 
   // Kept out of the node state so that nothing saved or compared can contain it.
   const displayNodes = useMemo(() => {
@@ -257,11 +258,13 @@ export const NodeGraphEditor = forwardRef<NodeGraphEditorHandle, NodeGraphEditor
   // page header instead of floating on the canvas.
   useImperativeHandle(ref, () => ({
     save: handleSave,
-    loadGraph: (next) => {
+    loadGraph: (next, drafts = {}) => {
       setNodes(toFlowNodes(next));
       setEdges(next.edges);
-      setSelectedNodeId(null);
-      setMapDrafts({});
+      // Unfinished text only shows on its node, so that's the one to show.
+      const [firstDraft] = Object.keys(drafts);
+      setSelectedNodeId(next.nodes.find((n) => firstDraft?.startsWith(`${n.id}:`))?.id ?? null);
+      setMapDrafts(drafts);
       requestAnimationFrame(() => void rfInstance?.fitView());
     },
     markSaved: (saved) => {
