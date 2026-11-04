@@ -6,15 +6,21 @@
 
 export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const MAX_TEXT_LENGTH = 255;
+export const MAX_EMAIL_LENGTH = 600;
 export const MIN_PASSWORD_LENGTH = 8;
 // bcrypt ignores everything after the first 72 bytes, so the server refuses more.
 export const MAX_PASSWORD_BYTES = 72;
+
+/** Length as the server counts it: characters of the text in the form it is stored. */
+export function characterCount(value: string): number {
+  return [...value.normalize('NFC')].length;
+}
 
 /** Validate an email field (required, format, length). */
 export function validateEmail(value: string): string | null {
   const email = value.trim();
   if (!email) return 'Email is required';
-  if (email.length > MAX_TEXT_LENGTH) return `Email must be at most ${MAX_TEXT_LENGTH} characters`;
+  if (email.length > MAX_EMAIL_LENGTH) return `Email must be at most ${MAX_EMAIL_LENGTH} characters`;
   if (!EMAIL_REGEX.test(email)) return 'Invalid email address';
   return null;
 }
@@ -34,7 +40,7 @@ export function requiredText(label: string, maxLength = MAX_TEXT_LENGTH): (value
   return (value) => {
     const text = value.trim();
     if (!text) return `${label} is required`;
-    if (text.length > maxLength) return `${label} must be at most ${maxLength} characters`;
+    if (characterCount(text) > maxLength) return `${label} must be at most ${maxLength} characters`;
     return null;
   };
 }

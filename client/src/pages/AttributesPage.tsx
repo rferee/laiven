@@ -34,6 +34,7 @@ import EmptyStateCard from '@/components/EmptyStateCard';
 import ExpandableCrudRow from '@/components/ExpandableCrudRow';
 import { useProjectRole } from '@/hooks/useProjectRole';
 import { getApiErrorMessage } from '@/utils/errors';
+import { characterCount } from '@/utils/validation';
 import {
   getAttributes,
   createAttribute,
@@ -51,7 +52,7 @@ import { queryKeys } from '@/utils/queryKeys';
 const shownInForm = () => undefined;
 
 const MAX_NAME_LENGTH = 255;
-const MAX_OPTION_LENGTH = 500;
+const MAX_OPTION_LENGTH = 1500;
 
 const ATTRIBUTE_TYPES: { value: Attribute['type']; label: string }[] = [
   { value: 'string', label: 'String' },
@@ -106,12 +107,12 @@ function useAttributeForm() {
     validate: {
       name: (v) => {
         if (!v.trim()) return 'Name is required';
-        return v.trim().length > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
+        return characterCount(v.trim()) > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
       },
       options: (v, values) => {
         if (values.type !== 'one-of') return null;
         if (v.length === 0) return values.storedWithoutOptions ? null : 'Add at least one option';
-        return v.some((option) => option.length > MAX_OPTION_LENGTH)
+        return v.some((option) => characterCount(option.trim()) > MAX_OPTION_LENGTH)
           ? `An option must be at most ${MAX_OPTION_LENGTH} characters`
           : null;
       },

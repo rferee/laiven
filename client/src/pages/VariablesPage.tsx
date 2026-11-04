@@ -33,6 +33,7 @@ import ExpandableCrudRow from '@/components/ExpandableCrudRow';
 import { useProjectRole } from '@/hooks/useProjectRole';
 import { useRegenerationReport } from '@/hooks/useRegenerationReport';
 import { getApiErrorMessage } from '@/utils/errors';
+import { characterCount } from '@/utils/validation';
 import {
   getVariables,
   createVariable,
@@ -46,7 +47,7 @@ import {
 /** These errors show in the form, so the app-wide notification stays out of it. */
 const shownInForm = () => undefined;
 
-const MAX_NAME_LENGTH = 255;
+const MAX_NAME_LENGTH = 300;
 const MAX_ITEM_LENGTH = 1000;
 
 const DATA_TYPES: { value: Variable['dataType']; label: string }[] = [
@@ -96,18 +97,24 @@ function quoted(value: string): string {
 }
 
 /**
- * What is stored for a typed value. A string is a literal that builders use exactly as it
- * stands, spaces included, and it may be empty. The server reads numbers past their spaces.
+ * A string or one-of value is a literal: the engine converts only integers and booleans,
+ * and hands these to graphs as the text they are, which a concatenation or a comparison
+ * can tell apart by a single space. So it is stored exactly as it stands, and it may be
+ * empty. The server reads numbers past their spaces.
  */
+function isLiteralText(dataType: Variable['dataType']): boolean {
+  return dataType === 'string' || dataType === 'one-of';
+}
+
 function storedValue(value: string, dataType: Variable['dataType']): string {
-  return dataType === 'string' ? value : value.trim();
+  return isLiteralText(dataType) ? value : value.trim();
 }
 
 /** Values are never converted: one that doesn't fit the data type is reported as it stands. */
 function valueProblem(value: string, dataType: Variable['dataType']): string | null {
   const stored = storedValue(value, dataType);
-  if (!stored && dataType !== 'string') return 'Value is required';
-  if (stored.length > MAX_ITEM_LENGTH) return `A value must be at most ${MAX_ITEM_LENGTH} characters`;
+  if (!stored && !isLiteralText(dataType)) return 'Value is required';
+  if ([...stored].length > MAX_ITEM_LENGTH) return `A value must be at most ${MAX_ITEM_LENGTH} characters`;
   // Digits beyond the range a number holds exactly are fine: the engine keeps them as digits.
   if (dataType === 'integer' && !(/^[+-]?\d+$/.test(stored) && Number.isInteger(Number(stored)))) {
     return `${quoted(stored)} is not a whole number`;
@@ -165,7 +172,7 @@ function useVariableForm() {
     validate: {
       name: (v) => {
         if (!v.trim()) return 'Name is required';
-        return v.trim().length > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
+        return characterCount(v.trim()) > MAX_NAME_LENGTH ? `Name must be at most ${MAX_NAME_LENGTH} characters` : null;
       },
       items: validateItems,
       pendingItem: (_value, values) => {
@@ -413,8 +420,8 @@ function VariableForm({
   };
 
   const handleConstantChange = (value: string) => {
-    // A string that was typed and cleared is the empty string. Only numbers need a value.
-    const cleared = value === '' && (dataType !== 'string' || items.length === 0);
+    // Literal text that was typed and cleared is the empty string. Only numbers need a value.
+    const cleared = value === '' && (!isLiteralText(dataType) || items.length === 0);
     form.setFieldValue('items', cleared ? [] : [{ id: items[0]?.id ?? randomId(), value }]);
   };
 
