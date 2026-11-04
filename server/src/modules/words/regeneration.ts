@@ -4,6 +4,7 @@ import { and, asc, eq, gt, isNull, lt, or, sql } from 'drizzle-orm';
 import { db } from '../../db/connection.js';
 import { projectRegeneration, projects, words } from '../../db/schema/index.js';
 import { pgErrorCode } from '../../utils/errors.js';
+import type { DbExecutor } from '../../utils/project-scope.js';
 import { createWordCascadeVersions } from '../versioning/service.js';
 import {
   applyDerivativeChanges, composeWordSnapshot, computeWordDerivatives, loadGenerationConfig,
@@ -318,9 +319,19 @@ export async function getRegenerationStatus(projectId: string): Promise<Regenera
 export async function regenerateProjectDerivatives(
   projectId: string,
   userId: string | null,
-  { waitMs = DEFAULT_REGENERATION_WAIT_MS }: { waitMs?: number } = {},
+  options: { waitMs?: number } = {},
 ): Promise<RegenerationStatus> {
-  await db.insert(projectRegeneration)
+  await requestRegeneration(db, projectId, userId);
+  return waitForRegeneration(projectId, options);
+}
+
+/**
+ * Records that a project needs regenerating. Call it in the transaction of the change
+ * that makes it necessary, as the last write there: the two then commit together, and
+ * the sweeper finds the request even if this process stops before starting the run.
+ */
+export async function requestRegeneration(executor: DbExecutor, projectId: string, userId: string | null): Promise<void> {
+  await executor.insert(projectRegeneration)
     .values({ projectId, requestedGeneration: 1, requestedBy: userId })
     .onConflictDoUpdate({
       target: projectRegeneration.projectId,
@@ -330,7 +341,13 @@ export async function regenerateProjectDerivatives(
         updatedAt: sql`now()`,
       },
     });
+}
 
+/** Starts work on what `requestRegeneration` recorded. See `regenerateProjectDerivatives` for the wait. */
+export async function waitForRegeneration(
+  projectId: string,
+  { waitMs = DEFAULT_REGENERATION_WAIT_MS }: { waitMs?: number } = {},
+): Promise<RegenerationStatus> {
   const running = startRun(projectId);
   if (waitMs > 0) {
     const giveUp = new AbortController();

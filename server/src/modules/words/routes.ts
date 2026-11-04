@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { and, desc, eq, isNull, lte, sql } from 'drizzle-orm';
 import { db } from '../../db/connection.js';
-import { derivativeTypes, versions, wordDerivatives, words } from '../../db/schema/index.js';
+import { derivativeTypes, versions, wordDerivatives, wordRelations, words } from '../../db/schema/index.js';
 import { requireProjectAccess } from '../../middleware/auth.js';
 import { ApiError, conflict, notFound } from '../../utils/errors.js';
 import { loadProjectEntity } from '../../utils/project-scope.js';
@@ -15,9 +15,12 @@ import {
   generateDerivatives, getInapplicableOverrides, getRegenerationStatus,
   getWordDerivativesResponse, getWordRelationsResponse, loadEnrichedWords, loadProjectAttributes,
   loadWordValues, lockProjectWord, lockUniqueValues, normalizeAttributeValues, normalizeText,
-  recordWordVersion, runWordValidation, saveAttributeValues, wordTransaction,
+  recordWordVersion, requestRegeneration, runWordValidation, saveAttributeValues, waitForRegeneration, wordTransaction,
 } from './service.js';
 import type { Attribute, ValidationResult } from './service.js';
+
+/** Long enough to answer with dependent words already right in a project of ordinary size. */
+const REFERENCED_DELETE_WAIT_MS = 2_000;
 
 const wordParams = z.object({ projectId: uuid, id: uuid });
 const derivativeParams = wordParams.extend({ derivativeTypeId: uuid });
@@ -59,6 +62,13 @@ const derivativeBody = z.object({
     invalid_type_error: 'value must be text',
   }),
 });
+
+/** Thrown to roll back a restore that today's rules refuse. */
+class RestoreRefused extends Error {
+  constructor(readonly validation: ValidationResult) {
+    super('Restore refused');
+  }
+}
 
 function sendValidationFailure(reply: FastifyReply, validation: ValidationResult, status = 400) {
   return reply.status(status).send({
@@ -348,12 +358,26 @@ export async function wordRoutes(app: FastifyInstance) {
   }, async (request) => {
     const { projectId, id } = wordParams.parse(request.params);
 
-    await wordTransaction(projectId, async (tx) => {
+    const referenced = await wordTransaction(projectId, async (tx) => {
       await lockProjectWord(tx, projectId, id);
       await tx.update(words).set({ deletedAt: new Date(), updatedAt: new Date() }).where(eq(words.id, id));
       await recordWordVersion(tx, projectId, id, request.userId!, 'deleted');
+
+      // Readers stop seeing a relation to a deleted word, which changes what graphs
+      // reading it compute for the words pointing here.
+      const [incoming] = await tx.select({ wordId: wordRelations.wordId }).from(wordRelations)
+        .innerJoin(words, eq(wordRelations.wordId, words.id))
+        .where(and(eq(wordRelations.relatedWordId, id), isNull(words.deletedAt)))
+        .limit(1);
+      if (incoming) await requestRegeneration(tx, projectId, request.userId!);
+      return incoming !== undefined;
     });
 
+    // The request has committed, so if this can't start, the sweeper does it.
+    if (referenced) {
+      await waitForRegeneration(projectId, { waitMs: REFERENCED_DELETE_WAIT_MS })
+        .catch((err) => request.log.error({ err, projectId }, 'Could not start derivative regeneration'));
+    }
     return { success: true };
   });
 
@@ -481,14 +505,9 @@ export async function wordRoutes(app: FastifyInstance) {
         tx, projectId, attrs, snapshot, version.createdAt, current.byIdentifier,
       );
 
-      // Today's rules apply to old values just as they do to a save.
-      await lockUniqueValues(tx, attrs, normalizeAttributeValues(attrs, restored).values);
-      const validation = await runWordValidation(projectId, restored, { excludeWordId: id, executor: tx, attrs });
-      if (!validation.valid) return { validation };
-
-      await saveAttributeValues(tx, id, attrs, validation.values);
-
       // Overrides become what the version had. Generation then fills in everything else.
+      // This comes before validation, because rules can read derivatives: they judge the
+      // state being restored, and a refusal rolls it back.
       const liveTypes = await tx.select({ id: derivativeTypes.id }).from(derivativeTypes)
         .where(and(eq(derivativeTypes.projectId, projectId), isNull(derivativeTypes.deletedAt)));
       const liveTypeIds = new Set(liveTypes.map((type) => type.id));
@@ -515,14 +534,24 @@ export async function wordRoutes(app: FastifyInstance) {
           });
       }
 
+      // Today's rules apply to old values just as they do to a save.
+      await lockUniqueValues(tx, attrs, normalizeAttributeValues(attrs, restored).values);
+      const validation = await runWordValidation(projectId, restored, { excludeWordId: id, executor: tx, attrs });
+      if (!validation.valid) throw new RestoreRefused(validation);
+
+      await saveAttributeValues(tx, id, attrs, validation.values);
+
       const generated = await generateDerivatives(tx, projectId, id, validation.values);
       await touchWord(tx, id, { attributesChanged: true });
       await recordWordVersion(tx, projectId, id, request.userId!, 'updated');
 
       return { validation, dropped, restoredTo: version.versionNumber, derivativeIssues: generated.issues };
+    }).catch((err) => {
+      if (err instanceof RestoreRefused) return { refused: err.validation };
+      throw err;
     });
 
-    if (!outcome.dropped) return sendValidationFailure(reply, outcome.validation, 409);
+    if ('refused' in outcome) return sendValidationFailure(reply, outcome.refused, 409);
     return {
       success: true,
       restoredTo: outcome.restoredTo,

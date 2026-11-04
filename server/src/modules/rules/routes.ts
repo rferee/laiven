@@ -14,7 +14,7 @@ import type { Transaction } from '../../utils/project-scope.js';
 import { projectParams } from '../../utils/validation.js';
 import {
   afterConfigChange, assertUnchangedSince, assertUsableAsRequiredWordRule, buildTestContext, checkGraphForSave, configName,
-  configTransaction, entityParams, expectedUpdatedAt, graphTestBody,
+  configTransaction, entityParams, expectedUpdatedAt, graphTestBody, recordConfigChange,
 } from '../config/service.js';
 import { loadFullDerivativeType } from '../derivatives/routes.js';
 import { executeRule } from '../node-engine/index.js';
@@ -220,11 +220,10 @@ export async function ruleRoutes(app: FastifyInstance) {
       const [updated] = await tx.update(rules).set(setValues).where(eq(rules.id, id)).returning();
       await createVersion('rule', id, request.userId!, { ...updated }, 'updated', tx);
 
-      return {
-        result: checked ? { ...updated, graphWarnings: checked.graphWarnings } : updated,
-        affectsGeneration: (graphSubmitted || enabledChanged)
-          && (await linkedDerivativeTypes(tx, projectId, id)).length > 0,
-      };
+      const affectsGeneration = (graphSubmitted || enabledChanged)
+        && (await linkedDerivativeTypes(tx, projectId, id)).length > 0;
+      if (affectsGeneration) await recordConfigChange(tx, request, projectId);
+      return { result: checked ? { ...updated, graphWarnings: checked.graphWarnings } : updated, affectsGeneration };
     });
 
     if (!affectsGeneration) return result;
@@ -255,6 +254,7 @@ export async function ruleRoutes(app: FastifyInstance) {
         const snapshot = await loadFullDerivativeType(tx, projectId, type.id);
         if (snapshot) await createVersion('derivative_type', type.id, request.userId!, { ...snapshot }, 'updated', tx);
       }
+      if (linkedTypes.length > 0) await recordConfigChange(tx, request, projectId);
       return { affectsGeneration: linkedTypes.length > 0 };
     });
 

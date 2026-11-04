@@ -9,7 +9,7 @@ import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
 import { projectParams } from '../../utils/validation.js';
 import {
-  afterConfigChange, assertNotReferenced, configName, configTransaction, entityParams, findGraphReferences,
+  afterConfigChange, assertNotReferenced, configName, configTransaction, recordConfigChange, entityParams, findGraphReferences,
   normalizedEnum, renameVariableReferences, toApiEnum, variableRef,
 } from '../config/service.js';
 import { createVersion, getVersionHistory } from '../versioning/service.js';
@@ -139,11 +139,10 @@ export async function variableRoutes(app: FastifyInstance) {
 
       const result = toApi(variable, await loadItems(tx, variable.id));
       await createVersion('variable', variable.id, request.userId!, { ...result }, 'created', tx);
-      return {
-        result,
-        // Graphs may be saved reading a name that doesn't exist yet. They read it now.
-        resolvesReferences: (await findGraphReferences(tx, projectId, variableRef(body.name))).length > 0,
-      };
+      // Graphs may be saved reading a name that doesn't exist yet. They read it now.
+      const resolvesReferences = (await findGraphReferences(tx, projectId, variableRef(body.name))).length > 0;
+      if (resolvesReferences) await recordConfigChange(tx, request, projectId);
+      return { result, resolvesReferences };
     });
 
     if (!resolvesReferences) return result;
@@ -203,11 +202,10 @@ export async function variableRoutes(app: FastifyInstance) {
       const full = toApi(updated, await loadItems(tx, id));
       await createVersion('variable', id, request.userId!, { ...full }, 'updated', tx);
 
-      return {
-        result: full,
-        affectsGeneration: resolvesReferences || (contentChanged
-          && (await findGraphReferences(tx, projectId, variableRef(nextName))).length > 0),
-      };
+      const affectsGeneration = resolvesReferences || (contentChanged
+        && (await findGraphReferences(tx, projectId, variableRef(nextName))).length > 0);
+      if (affectsGeneration) await recordConfigChange(tx, request, projectId);
+      return { result: full, affectsGeneration };
     });
 
     if (!affectsGeneration) return result;

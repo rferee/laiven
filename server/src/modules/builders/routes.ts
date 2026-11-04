@@ -9,7 +9,7 @@ import type { DbExecutor } from '../../utils/project-scope.js';
 import { projectParams } from '../../utils/validation.js';
 import {
   afterConfigChange, assertNotReferenced, assertUnchangedSince, buildTestContext, checkGraphForSave, configName,
-  configTransaction, entityParams, expectedUpdatedAt, graphTestBody,
+  configTransaction, entityParams, expectedUpdatedAt, graphTestBody, recordConfigChange,
 } from '../config/service.js';
 import { executeBuilder } from '../node-engine/index.js';
 import type { NodeGraph } from '../node-engine/types.js';
@@ -92,10 +92,9 @@ export async function builderRoutes(app: FastifyInstance) {
       const [updated] = await tx.update(builders).set(setValues).where(eq(builders.id, id)).returning();
       await createVersion('builder', id, request.userId!, { ...updated }, 'updated', tx);
 
-      return {
-        result: checked ? { ...updated, graphWarnings: checked.graphWarnings } : updated,
-        inUse: (await typesUsingBuilder(tx, projectId, id)).length > 0,
-      };
+      const inUse = (await typesUsingBuilder(tx, projectId, id)).length > 0;
+      if (graphSubmitted && inUse) await recordConfigChange(tx, request, projectId);
+      return { result: checked ? { ...updated, graphWarnings: checked.graphWarnings } : updated, inUse };
     });
 
     if (!graphSubmitted || !inUse) return result;

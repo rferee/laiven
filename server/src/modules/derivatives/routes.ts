@@ -17,6 +17,7 @@ import { projectParams, uuid } from '../../utils/validation.js';
 import {
   afterConfigChange, assertNotReferenced, assertSameIds, configName, configTransaction, derivativeRef,
   displayOrder, entityParams, findGraphReferences, machineIdentifier, nextDisplayOrder, reorderBody,
+  recordConfigChange, touchProject,
 } from '../config/service.js';
 import { createVersion, getVersionHistory } from '../versioning/service.js';
 
@@ -229,6 +230,7 @@ export async function derivativeTypeRoutes(app: FastifyInstance) {
 
       const full = await loadFullDerivativeType(tx, projectId, dtype.id);
       await createVersion('derivative_type', dtype.id, request.userId!, { ...full }, 'created', tx);
+      await recordConfigChange(tx, request, projectId);
       return full;
     });
 
@@ -290,10 +292,10 @@ export async function derivativeTypeRoutes(app: FastifyInstance) {
       }
 
       await tx.update(derivativeTypes).set(setValues).where(eq(derivativeTypes.id, id));
-      return {
-        result: await recordVersion(tx, projectId, id, request.userId!),
-        affectsGeneration: builderChanged || dependenciesChanged,
-      };
+      const result = await recordVersion(tx, projectId, id, request.userId!);
+      const affectsGeneration = builderChanged || dependenciesChanged;
+      if (affectsGeneration) await recordConfigChange(tx, request, projectId);
+      return { result, affectsGeneration };
     });
 
     if (!affectsGeneration) return result;
@@ -324,6 +326,7 @@ export async function derivativeTypeRoutes(app: FastifyInstance) {
       await tx.delete(derivativeTypeDependencies).where(eq(derivativeTypeDependencies.derivativeTypeId, id));
       await tx.update(derivativeTypes).set({ deletedAt: new Date() }).where(eq(derivativeTypes.id, id));
       await createVersion('derivative_type', id, request.userId!, { ...snapshot }, 'deleted', tx);
+      await recordConfigChange(tx, request, projectId);
     });
 
     return { success: true, regeneration: await afterConfigChange(request, projectId) };
@@ -380,6 +383,8 @@ export async function derivativeTypeRoutes(app: FastifyInstance) {
       }).returning();
 
       await recordVersion(tx, projectId, id, request.userId!);
+      await touchProject(tx, projectId);
+      await recordConfigChange(tx, request, projectId);
       return created;
     });
 
@@ -411,7 +416,11 @@ export async function derivativeTypeRoutes(app: FastifyInstance) {
         .returning();
 
       const changed = row.required !== existing.required;
-      if (changed) await recordVersion(tx, projectId, id, request.userId!);
+      await touchProject(tx, projectId);
+      if (changed) {
+        await recordVersion(tx, projectId, id, request.userId!);
+        await recordConfigChange(tx, request, projectId);
+      }
       return { updated: row, requiredChanged: changed };
     });
 
@@ -438,6 +447,7 @@ export async function derivativeTypeRoutes(app: FastifyInstance) {
           .set({ displayOrder: index })
           .where(eq(derivativeTypeRuleLinks.id, linkId));
       }
+      await touchProject(tx, projectId);
     });
     return { success: true };
   });
@@ -456,6 +466,8 @@ export async function derivativeTypeRoutes(app: FastifyInstance) {
         .returning();
       if (!deleted) throw notFound('Applicability link not found');
       await recordVersion(tx, projectId, id, request.userId!);
+      await touchProject(tx, projectId);
+      await recordConfigChange(tx, request, projectId);
     });
 
     return { success: true, regeneration: await afterConfigChange(request, projectId) };

@@ -18,7 +18,7 @@ import { isUuid } from '../../utils/validation.js';
 import { lockProjectConfig } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
 
-export { regenerateProjectDerivatives, getRegenerationStatus } from './regeneration.js';
+export { regenerateProjectDerivatives, requestRegeneration, waitForRegeneration, getRegenerationStatus } from './regeneration.js';
 export type { RegenerationStatus } from './regeneration.js';
 
 export type Attribute = typeof attributes.$inferSelect;
@@ -33,6 +33,7 @@ const MAX_INTEGER = 2147483647;
 const MIN_INTEGER = -2147483648;
 const MAX_ONE_OF_LENGTH = 500;
 const MAX_RELATIONS_PER_ATTRIBUTE = 1000;
+const RELATION_INSERT_BATCH = 5000;
 
 // ──────────────────────────────────────────────
 // Normalization
@@ -750,7 +751,10 @@ export async function saveAttributeValues(
     }
   }
   if (scalarRows.length > 0) await tx.insert(wordAttributeValues).values(scalarRows);
-  if (relationRows.length > 0) await tx.insert(wordRelations).values(relationRows);
+  // One statement can bind at most 65,534 parameters, and each row takes three.
+  for (let start = 0; start < relationRows.length; start += RELATION_INSERT_BATCH) {
+    await tx.insert(wordRelations).values(relationRows.slice(start, start + RELATION_INSERT_BATCH));
+  }
 }
 
 // ──────────────────────────────────────────────
@@ -833,7 +837,8 @@ export async function loadGenerationConfig(executor: DbExecutor, projectId: stri
     const builderGraph = type.builderId ? builderGraphs.get(type.builderId) : undefined;
     reads.set(type.id, new Set([
       ...(builderGraph ? derivativesReadBy(builderGraph) : []),
-      ...(applicability.get(type.id) ?? []).flatMap((rule) => derivativesReadBy(rule.graph)),
+      // Generation only runs required rules, so what an optional one reads can't hold it up.
+      ...(applicability.get(type.id) ?? []).filter((rule) => rule.required).flatMap((rule) => derivativesReadBy(rule.graph)),
     ]));
   }
   for (const dep of deps) {
@@ -841,11 +846,12 @@ export async function loadGenerationConfig(executor: DbExecutor, projectId: stri
     if (dependsOn) reads.get(dep.derivativeTypeId)?.add(dependsOn.identifier);
   }
 
-  // A graph reading a derivative needs it computed first, declared or not.
+  // A graph reading a derivative needs it computed first, declared or not. A type reading
+  // itself can never be placed, which reports it instead of computing from an empty input.
   const typeByIdentifier = new Map(liveTypes.map((type) => [type.identifier, type]));
   const readEdges = [...reads].flatMap(([derivativeTypeId, identifiers]) => [...identifiers].flatMap((identifier) => {
     const dependsOn = typeByIdentifier.get(identifier);
-    return dependsOn && dependsOn.id !== derivativeTypeId ? [{ derivativeTypeId, dependsOnId: dependsOn.id }] : [];
+    return dependsOn ? [{ derivativeTypeId, dependsOnId: dependsOn.id }] : [];
   }));
 
   const { sorted, unordered } = topologicalSortDerivatives(liveTypes, [...deps, ...readEdges]);

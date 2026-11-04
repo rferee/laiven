@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { eq, and, asc, ilike, isNull, inArray, notExists, or, sql } from 'drizzle-orm';
+import type { AnyColumn } from 'drizzle-orm';
 import { unionAll } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 import { db } from '../../db/connection.js';
@@ -70,12 +71,15 @@ async function withProjectActivity<T extends { id: string; updatedAt: Date }>(ro
     .groupBy(words.projectId);
   const statsByProject = new Map(stats.map((row) => [row.projectId, row]));
 
+  // Deleting one of these sets only deleted_at.
+  const lastChange = (table: { updatedAt: AnyColumn; deletedAt: AnyColumn }) =>
+    sql<Date>`greatest(${table.updatedAt}, ${table.deletedAt})`.as('changed_at');
   const configChanges = unionAll(
-    db.select({ projectId: attributes.projectId, changedAt: attributes.updatedAt }).from(attributes),
-    db.select({ projectId: variables.projectId, changedAt: variables.updatedAt }).from(variables),
-    db.select({ projectId: rules.projectId, changedAt: rules.updatedAt }).from(rules),
-    db.select({ projectId: builders.projectId, changedAt: builders.updatedAt }).from(builders),
-    db.select({ projectId: derivativeTypes.projectId, changedAt: derivativeTypes.updatedAt }).from(derivativeTypes),
+    db.select({ projectId: attributes.projectId, changedAt: lastChange(attributes) }).from(attributes),
+    db.select({ projectId: variables.projectId, changedAt: lastChange(variables) }).from(variables),
+    db.select({ projectId: rules.projectId, changedAt: lastChange(rules) }).from(rules),
+    db.select({ projectId: builders.projectId, changedAt: lastChange(builders) }).from(builders),
+    db.select({ projectId: derivativeTypes.projectId, changedAt: lastChange(derivativeTypes) }).from(derivativeTypes),
   ).as('config_changes');
   const configStats = await db.select({
     projectId: configChanges.projectId,

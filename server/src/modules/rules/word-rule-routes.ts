@@ -9,7 +9,7 @@ import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { Transaction } from '../../utils/project-scope.js';
 import { projectParams, uuid } from '../../utils/validation.js';
 import {
-  assertSameIds, assertUsableAsRequiredWordRule, configTransaction, displayOrder, nextDisplayOrder, reorderBody,
+  assertSameIds, assertUsableAsRequiredWordRule, configTransaction, displayOrder, nextDisplayOrder, reorderBody, touchProject,
 } from '../config/service.js';
 import { createVersion } from '../versioning/service.js';
 
@@ -98,6 +98,7 @@ export async function wordRuleLinkRoutes(app: FastifyInstance) {
         required: link.required,
         displayOrder: link.displayOrder,
       });
+      await touchProject(tx, projectId);
       return link;
     });
   });
@@ -136,6 +137,7 @@ export async function wordRuleLinkRoutes(app: FastifyInstance) {
           displayOrder: updated.displayOrder,
         });
       }
+      await touchProject(tx, projectId);
       return updated;
     });
   });
@@ -156,6 +158,7 @@ export async function wordRuleLinkRoutes(app: FastifyInstance) {
       for (const [index, id] of linkIds.entries()) {
         await tx.update(wordRuleLinks).set({ displayOrder: index }).where(eq(wordRuleLinks.id, id));
       }
+      await touchProject(tx, projectId);
     });
 
     return { success: true };
@@ -174,6 +177,7 @@ export async function wordRuleLinkRoutes(app: FastifyInstance) {
         .returning();
       if (!deleted) throw notFound('Word rule link not found');
       await recordLinkChange(tx, projectId, deleted.ruleId, request.userId!, null);
+      await touchProject(tx, projectId);
     });
 
     return { success: true };

@@ -2,7 +2,7 @@ import type { FastifyRequest } from 'fastify';
 import { and, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/connection.js';
-import { attributes, builders, derivativeTypes, rules, variables } from '../../db/schema/index.js';
+import { attributes, builders, derivativeTypes, projects, rules, variables } from '../../db/schema/index.js';
 import type { NodeGraph } from '../../db/schema/index.js';
 import { ApiError, badRequest } from '../../utils/errors.js';
 import { lockProjectConfig } from '../../utils/project-scope.js';
@@ -13,7 +13,7 @@ import { referenceName } from '../node-engine/coerce.js';
 import type { ExecutionContext, GraphIssue } from '../node-engine/types.js';
 import { createVersion } from '../versioning/service.js';
 import {
-  loadProjectAttributes, loadVariablesMap, normalizeAttributeValues, regenerateProjectDerivatives,
+  loadProjectAttributes, loadVariablesMap, normalizeAttributeValues, requestRegeneration, waitForRegeneration,
 } from '../words/service.js';
 import type { RegenerationStatus } from '../words/service.js';
 
@@ -37,8 +37,16 @@ export function configTransaction<T>(projectId: string, work: (tx: Transaction) 
 }
 
 /**
- * The one rule for regeneration: call this after commit when a change can alter what
- * derivative generation computes, and only then.
+ * Links have no timestamp of their own, and their parents' guard open editors against
+ * overwriting a change to the parent itself, so link changes show on the project.
+ */
+export async function touchProject(tx: Transaction, projectId: string): Promise<void> {
+  await tx.update(projects).set({ updatedAt: new Date() }).where(eq(projects.id, projectId));
+}
+
+/**
+ * The one rule for regeneration: call this in the transaction of a change that can alter
+ * what derivative generation computes, and only then, and `afterConfigChange` after commit.
  *
  * Regenerates:
  * - derivative type created or deleted, or its builder or dependencies changed
@@ -57,24 +65,33 @@ export function configTransaction<T>(projectId: string, work: (tx: Transaction) 
  * already read its identifier give the same result. Renaming a variable rewrites the
  * graphs reading it, which leaves their results as they were.
  *
- * Runs through the per-project lease, so overlapping saves coalesce. The wait is
- * bounded and the returned status says whether the run has finished. The change has
- * already committed, so failing to request a run is reported and doesn't fail the save.
+ * The request commits with the change, so a run that can't start now is still picked up
+ * by the sweeper.
+ */
+export function recordConfigChange(tx: Transaction, request: FastifyRequest, projectId: string): Promise<void> {
+  return requestRegeneration(tx, projectId, request.userId!);
+}
+
+/**
+ * Starts what `recordConfigChange` recorded. Runs through the per-project lease, so
+ * overlapping saves coalesce. The wait is bounded and the returned status says whether
+ * the run has finished. The change and its request have already committed, so a failure
+ * here means the sweeper takes over, and doesn't fail the save.
  */
 export async function afterConfigChange(request: FastifyRequest, projectId: string): Promise<RegenerationStatus> {
   try {
-    return await regenerateProjectDerivatives(projectId, request.userId!);
+    return await waitForRegeneration(projectId);
   } catch (err) {
-    request.log.error({ err, projectId }, 'Could not request derivative regeneration');
+    request.log.error({ err, projectId }, 'Could not start derivative regeneration');
     return {
-      status: 'failed',
+      status: 'queued',
       requestedGeneration: 0,
       completedGeneration: 0,
       wordsProcessed: 0,
       wordsChanged: 0,
       issueCount: 0,
       lastIssue: null,
-      lastError: 'Regeneration could not be requested',
+      lastError: null,
     };
   }
 }
