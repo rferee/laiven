@@ -195,8 +195,8 @@ describe('Builders — Extended', () => {
     expect(res.json().value).toBe('bnn');
   });
 
-  // 7. replace_pattern with invalid regex — graceful handling
-  it('replace_pattern: invalid regex handled gracefully', async () => {
+  // 7. replace_pattern with invalid regex — reported, not swallowed
+  it('replace_pattern: invalid regex is reported as an error', async () => {
     const graph = simpleGraph('t7', 'replace_pattern', {
       pattern: '[invalid',
       replaceWith: '',
@@ -206,8 +206,10 @@ describe('Builders — Extended', () => {
     cleanupIds.push(builder.id);
 
     const res = await testBuilder(builder.id, { word: 'hello' });
-    // Executor catches invalid regex and returns original input
     expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe('error');
+    expect(res.json().value).toBeNull();
+    expect(res.json().error).toContain('Invalid regular expression');
   });
 
   // 8. substring(0, 3)
@@ -222,7 +224,7 @@ describe('Builders — Extended', () => {
   });
 
   // 9. substring with negative end
-  it('substring with negative end index: verify behavior', async () => {
+  it('substring with negative end index is an error', async () => {
     const graph = simpleGraph('t9', 'substring', { start: 0, end: -1 });
     const builder = await createBuilder('test-builder-substring-neg', graph);
     cleanupIds.push(builder.id);
@@ -230,8 +232,8 @@ describe('Builders — Extended', () => {
     const res = await testBuilder(builder.id, { word: 'hello' });
     expect(res.statusCode).toBe(200);
     const body = res.json();
-    // JS String.substring treats negative indices as 0, so 'hello'.substring(0, -1) === 'hello'.substring(0, 0) === ''
-    expect(body.value).toBe('');
+    expect(body.status).toBe('error');
+    expect(body.value).toBeNull();
   });
 
   // 10. to_uppercase

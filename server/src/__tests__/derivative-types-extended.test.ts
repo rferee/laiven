@@ -96,9 +96,9 @@ async function createSimpleRule(name: string) {
       },
       {
         id: 'check-1',
-        type: 'is_not_empty',
+        type: 'length_compare',
         position: { x: 200, y: 0 },
-        data: {},
+        data: { operator: 'greater_than', value: 0 },
       },
       {
         id: 'return-1',
@@ -120,7 +120,7 @@ async function createSimpleRule(name: string) {
         source: 'check-1',
         sourceHandle: 'output',
         target: 'return-1',
-        targetHandle: 'value',
+        targetHandle: 'pass',
       },
     ],
   };

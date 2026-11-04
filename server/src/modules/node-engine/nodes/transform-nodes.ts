@@ -1,5 +1,10 @@
 import type { NodeDefinition } from '../types.js';
-import { runSafeRegex } from '../../../utils/safe-regex.js';
+import { asString, collectInputs, graphemes, normalizeValue, ownGet, readCount } from '../coerce.js';
+import { MAX_STRING_LENGTH } from '../limits.js';
+import { regexReplace } from '../safe-regex.js';
+
+const N_PORT = { id: 'n', label: 'N', type: 'number' } as const;
+const CHARACTERS_NOTE = 'A character is a whole letter including its combining marks.';
 
 const transformNodes: NodeDefinition[] = [
   {
@@ -8,13 +13,14 @@ const transformNodes: NodeDefinition[] = [
     category: 'Transform',
     description:
       'Adds a configured suffix to the end of the input string and outputs the result. The classic "add -ed / -rath / -s" step at the end of a builder pipeline.',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+    inputs: [
+      { id: 'input', label: 'Input', type: 'string' },
+      { id: 'suffix', label: 'Suffix', type: 'string' },
+    ],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'suffix', label: 'Suffix', type: 'text' }],
     execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const suffix = String(inputs.suffix ?? node.data.suffix ?? '');
-      return { output: input + suffix };
+      return { output: asString(inputs.input) + asString(inputs.suffix ?? node.data.suffix) };
     },
   },
 
@@ -24,13 +30,14 @@ const transformNodes: NodeDefinition[] = [
     category: 'Transform',
     description:
       'Adds a configured prefix to the beginning of the input string. Handy for class markers or reduplication.',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+    inputs: [
+      { id: 'input', label: 'Input', type: 'string' },
+      { id: 'prefix', label: 'Prefix', type: 'string' },
+    ],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'prefix', label: 'Prefix', type: 'text' }],
     execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const prefix = String(inputs.prefix ?? node.data.prefix ?? '');
-      return { output: prefix + input };
+      return { output: asString(inputs.prefix ?? node.data.prefix) + asString(inputs.input) };
     },
   },
 
@@ -39,14 +46,14 @@ const transformNodes: NodeDefinition[] = [
     label: 'Remove Last N',
     category: 'Transform',
     description:
-      'Removes the last N characters from the input string. If N is greater than or equal to the string length the result is an empty string — commonly used to strip a known ending before swapping it for another.',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+      'Removes the last N characters from the input string. If N is greater than or equal to the string length the result is an empty string — commonly used to strip a known ending before swapping it for another. ' + CHARACTERS_NOTE,
+    inputs: [{ id: 'input', label: 'Input', type: 'string' }, N_PORT],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'n', label: 'N', type: 'number' }],
     execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const n = Number(inputs.n ?? node.data.n ?? 0);
-      return { output: n >= input.length ? '' : input.slice(0, -n) };
+      const characters = graphemes(asString(inputs.input));
+      const n = readCount(inputs.n ?? node.data.n, 'N');
+      return { output: characters.slice(0, Math.max(0, characters.length - n)).join('') };
     },
   },
 
@@ -55,14 +62,14 @@ const transformNodes: NodeDefinition[] = [
     label: 'Remove First N',
     category: 'Transform',
     description:
-      'Removes the first N characters from the input string. Useful for stripping a leading class marker before applying further transforms.',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+      'Removes the first N characters from the input string. Useful for stripping a leading class marker before applying further transforms. ' + CHARACTERS_NOTE,
+    inputs: [{ id: 'input', label: 'Input', type: 'string' }, N_PORT],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'n', label: 'N', type: 'number' }],
     execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const n = Number(inputs.n ?? node.data.n ?? 0);
-      return { output: input.slice(n) };
+      const characters = graphemes(asString(inputs.input));
+      const n = readCount(inputs.n ?? node.data.n, 'N');
+      return { output: characters.slice(n).join('') };
     },
   },
 
@@ -71,18 +78,29 @@ const transformNodes: NodeDefinition[] = [
     label: 'Replace',
     category: 'Transform',
     description:
-      'Replaces every occurrence of a substring with another string. This is a literal (non-regex) replacement — for a pattern-based version use Replace Pattern instead.',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+      'Replaces every occurrence of a substring with another string. This is a literal (non-regex) replacement — for a pattern-based version use Replace Pattern instead. An empty search leaves the input unchanged.',
+    inputs: [
+      { id: 'input', label: 'Input', type: 'string' },
+      { id: 'search', label: 'Search', type: 'string' },
+      { id: 'replaceWith', label: 'Replace With', type: 'string' },
+    ],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [
       { key: 'search', label: 'Search', type: 'text' },
       { key: 'replaceWith', label: 'Replace With', type: 'text' },
     ],
     execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const search = String(inputs.search ?? node.data.search ?? '');
-      const replaceWith = String(inputs.replaceWith ?? node.data.replaceWith ?? '');
-      return { output: input.split(search).join(replaceWith) };
+      const input = asString(inputs.input);
+      const search = asString(inputs.search ?? node.data.search);
+      const replaceWith = asString(inputs.replaceWith ?? node.data.replaceWith);
+      if (search === '') return { output: input };
+
+      const parts = input.split(search);
+      const length = input.length + (parts.length - 1) * (replaceWith.length - search.length);
+      if (length > MAX_STRING_LENGTH) {
+        throw new Error(`Result of ${length} characters exceeds the limit of ${MAX_STRING_LENGTH}`);
+      }
+      return { output: parts.join(replaceWith) };
     },
   },
 
@@ -91,21 +109,28 @@ const transformNodes: NodeDefinition[] = [
     label: 'Replace Pattern',
     category: 'Transform',
     description:
-      'Regex-based find and replace. Accepts a pattern and replacement string plus optional flags — for example, replacing all vowels or applying ablaut by matching groups.',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+      'Regex-based find and replace, in Unicode mode. Accepts a pattern and replacement string plus optional flags — for example, replacing all vowels or applying ablaut by matching groups. An invalid pattern or one that runs too long is reported as an error.',
+    inputs: [
+      { id: 'input', label: 'Input', type: 'string' },
+      { id: 'pattern', label: 'Pattern', type: 'string' },
+      { id: 'replaceWith', label: 'Replace With', type: 'string' },
+    ],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [
       { key: 'pattern', label: 'Pattern', type: 'regex' },
       { key: 'replaceWith', label: 'Replace With', type: 'text' },
-      { key: 'flags', label: 'Flags', type: 'text' },
+      {
+        key: 'flags',
+        label: 'Flags',
+        type: 'text',
+        description: 'Empty means g (replace every match). To replace only the first match, enter flags without g, for example u.',
+      },
     ],
-    execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const pattern = String(inputs.pattern ?? node.data.pattern ?? '');
-      const replaceWith = String(inputs.replaceWith ?? node.data.replaceWith ?? '');
-      const flags = String(node.data.flags ?? 'g');
-      const result = runSafeRegex(pattern, flags, input, (re, s) => s.replace(re, replaceWith));
-      return { output: result.ok ? (result.value as string) : input };
+    execute: (node, inputs, _context, runtime) => {
+      const pattern = asString(inputs.pattern ?? node.data.pattern);
+      const replaceWith = asString(inputs.replaceWith ?? node.data.replaceWith);
+      const flags = asString(node.data.flags) || 'g';
+      return { output: regexReplace(pattern, flags, asString(inputs.input), replaceWith, runtime?.regexTimeoutMs) };
     },
   },
 
@@ -114,18 +139,22 @@ const transformNodes: NodeDefinition[] = [
     label: 'Substring',
     category: 'Transform',
     description:
-      'Extracts a portion of the input string by start (inclusive) and optional end (exclusive) index. Negative indexes are not supported — use Get First N or Get Last N for those cases.',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+      'Extracts a portion of the input string by start (inclusive) and optional end (exclusive) character index. A negative index is an error — use Get First N or Get Last N for those cases — and an end before the start gives an empty string. ' + CHARACTERS_NOTE,
+    inputs: [
+      { id: 'input', label: 'Input', type: 'string' },
+      { id: 'start', label: 'Start', type: 'number' },
+      { id: 'end', label: 'End', type: 'number' },
+    ],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [
       { key: 'start', label: 'Start', type: 'number' },
       { key: 'end', label: 'End', type: 'number' },
     ],
     execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const start = Number(inputs.start ?? node.data.start ?? 0);
-      const end = inputs.end != null ? Number(inputs.end) : (node.data.end != null ? Number(node.data.end) : undefined);
-      return { output: input.substring(start, end) };
+      const start = readCount(inputs.start ?? node.data.start, 'Start');
+      const rawEnd = inputs.end ?? node.data.end;
+      const end = rawEnd === null || rawEnd === undefined || rawEnd === '' ? undefined : readCount(rawEnd, 'End');
+      return { output: graphemes(asString(inputs.input)).slice(start, end).join('') };
     },
   },
 
@@ -138,7 +167,7 @@ const transformNodes: NodeDefinition[] = [
     inputs: [{ id: 'input', label: 'Input', type: 'string' }],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     execute: (_node, inputs) => {
-      return { output: String(inputs.input ?? '').toUpperCase() };
+      return { output: asString(inputs.input).toUpperCase() };
     },
   },
 
@@ -151,7 +180,7 @@ const transformNodes: NodeDefinition[] = [
     inputs: [{ id: 'input', label: 'Input', type: 'string' }],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     execute: (_node, inputs) => {
-      return { output: String(inputs.input ?? '').toLowerCase() };
+      return { output: asString(inputs.input).toLowerCase() };
     },
   },
 
@@ -160,27 +189,17 @@ const transformNodes: NodeDefinition[] = [
     label: 'Concatenate',
     category: 'Transform',
     description:
-      'Joins two or more string inputs together. Supports a configurable separator which is inserted between non-empty parts — useful for hyphenated or dotted compound forms.',
+      'Joins its inputs together, leaving out empty ones. Supports a configurable separator which is inserted between non-empty parts — useful for hyphenated or dotted compound forms.',
     inputs: [
       { id: 'a', label: 'A', type: 'string' },
       { id: 'b', label: 'B', type: 'string' },
+      { id: 'separator', label: 'Separator', type: 'string' },
     ],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'separator', label: 'Separator', type: 'text' }],
-    execute: (_node, inputs) => {
-      const parts: string[] = [];
-      for (let i = 0; i < 10; i++) {
-        const key = `input_${i}`;
-        if (inputs[key] !== undefined && inputs[key] !== null) {
-          parts.push(String(inputs[key]));
-        }
-      }
-      if (parts.length === 0) {
-        if (inputs.a !== undefined) parts.push(String(inputs.a ?? ''));
-        if (inputs.b !== undefined) parts.push(String(inputs.b ?? ''));
-      }
-      const separator = String(inputs.separator ?? '');
-      return { output: parts.join(separator) };
+    execute: (node, inputs) => {
+      const parts = collectInputs(inputs, ['a', 'b']).map(asString).filter(part => part !== '');
+      return { output: parts.join(asString(inputs.separator ?? node.data.separator)) };
     },
   },
 
@@ -189,14 +208,14 @@ const transformNodes: NodeDefinition[] = [
     label: 'Get Last N',
     category: 'Transform',
     description:
-      'Returns the last N characters of the input string. Typically used to inspect a word ending before branching — for example, "what sound does this word end in?".',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+      'Returns the last N characters of the input string. Typically used to inspect a word ending before branching — for example, "what sound does this word end in?". ' + CHARACTERS_NOTE,
+    inputs: [{ id: 'input', label: 'Input', type: 'string' }, N_PORT],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'n', label: 'N', type: 'number' }],
     execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const n = Number(inputs.n ?? node.data.n ?? 0);
-      return { output: input.slice(-n) };
+      const characters = graphemes(asString(inputs.input));
+      const n = readCount(inputs.n ?? node.data.n, 'N');
+      return { output: characters.slice(Math.max(0, characters.length - n)).join('') };
     },
   },
 
@@ -205,14 +224,14 @@ const transformNodes: NodeDefinition[] = [
     label: 'Get First N',
     category: 'Transform',
     description:
-      'Returns the first N characters of the input string. Useful for prefix inspection without destructively slicing the original word.',
-    inputs: [{ id: 'input', label: 'Input', type: 'string' }],
+      'Returns the first N characters of the input string. Useful for prefix inspection without destructively slicing the original word. ' + CHARACTERS_NOTE,
+    inputs: [{ id: 'input', label: 'Input', type: 'string' }, N_PORT],
     outputs: [{ id: 'output', label: 'Result', type: 'string' }],
     configFields: [{ key: 'n', label: 'N', type: 'number' }],
     execute: (node, inputs) => {
-      const input = String(inputs.input ?? '');
-      const n = Number(inputs.n ?? node.data.n ?? 0);
-      return { output: input.slice(0, n) };
+      const characters = graphemes(asString(inputs.input));
+      const n = readCount(inputs.n ?? node.data.n, 'N');
+      return { output: characters.slice(0, n).join('') };
     },
   },
 
@@ -229,10 +248,11 @@ const transformNodes: NodeDefinition[] = [
       { key: 'defaultValue', label: 'Default', type: 'text' },
     ],
     execute: (node, inputs) => {
-      const key = String(inputs.key ?? '');
+      const key = asString(inputs.key);
       const map = (node.data.map ?? {}) as Record<string, string>;
-      const defaultValue = node.data.defaultValue as string | undefined;
-      return { output: map[key] ?? defaultValue ?? null };
+      const matchingKey = Object.keys(map).find(candidate => candidate.normalize('NFC') === key);
+      const value = matchingKey === undefined ? undefined : ownGet(map, matchingKey);
+      return { output: normalizeValue(value ?? node.data.defaultValue ?? null) };
     },
   },
 ];

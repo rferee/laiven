@@ -1,6 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { executeGraph, executeRule, executeBuilder } from '../executor.js';
+import { executeGraph as runGraph, executeRule, executeBuilder } from '../executor.js';
 import type { NodeGraph, GraphNode, GraphEdge, ExecutionContext } from '../types.js';
+
+// Most node tests have no return node and look at what the last node produced,
+// which production code deliberately never treats as a result.
+function executeGraph(graph: NodeGraph, context: ExecutionContext) {
+  const result = runGraph(graph, context);
+  if (!result.success || result.terminal) return result;
+  const last = [...result.trace].reverse().find(step => step.status === 'success' && step.outputs.output !== undefined);
+  return { ...result, output: last?.outputs.output ?? null };
+}
 
 function makeNode(
   id: string,
@@ -558,7 +567,7 @@ describe('Condition nodes', () => {
       expect(result.output).toBe(false);
     });
 
-    it('returns false for an invalid regex pattern', () => {
+    it('reports an invalid regex pattern as an error', () => {
       const input = makeNode('in', 'literal_value', { value: 'test' });
       const check = makeNode('m', 'matches_pattern', { pattern: '[invalid' });
       const graph: NodeGraph = {
@@ -566,7 +575,10 @@ describe('Condition nodes', () => {
         edges: [makeEdge('in', 'output', 'm', 'input')],
       };
       const result = executeGraph(graph, emptyCtx());
-      expect(result.output).toBe(false);
+      expect(result.success).toBe(false);
+      expect(result.errorCode).toBe('node_error');
+      expect(result.output).toBeNull();
+      expect(result.failedNodes[0].nodeId).toBe('m');
     });
 
     it('supports flags (case insensitive)', () => {
@@ -755,12 +767,7 @@ describe('Transform nodes', () => {
         edges: [makeEdge('in', 'output', 'rm', 'input')],
       };
       const result = executeGraph(graph, emptyCtx());
-      // slice(0, -0) returns '' because -0 is treated as 0 in slice
-      // But the implementation checks n >= length first, so for n=0 and length=5:
-      // 0 >= 5 is false, so it does input.slice(0, -0) which is ''
-      // Actually -0 === 0 so slice(0, 0) = ''
-      // This is arguably a quirk; let's just verify what the code does
-      expect(typeof result.output).toBe('string');
+      expect(result.output).toBe('hello');
     });
   });
 
@@ -1078,8 +1085,8 @@ describe('Flow control nodes', () => {
         edges: [
           makeEdge('cond', 'output', 'br', 'condition'),
           makeEdge('val', 'output', 'br', 'value'),
-          makeEdge('br', 'true', 'rt', 'input'),
-          makeEdge('br', 'false', 'rf', 'input'),
+          makeEdge('br', 'true', 'rt', 'value'),
+          makeEdge('br', 'false', 'rf', 'value'),
         ],
       };
       const result = executeGraph(graph, emptyCtx());
@@ -1099,8 +1106,8 @@ describe('Flow control nodes', () => {
         nodes: [cond, branch, retTrue, retFalse],
         edges: [
           makeEdge('cond', 'output', 'br', 'condition'),
-          makeEdge('br', 'true', 'rt', 'input'),
-          makeEdge('br', 'false', 'rf', 'input'),
+          makeEdge('br', 'true', 'rt', 'value'),
+          makeEdge('br', 'false', 'rf', 'value'),
         ],
       };
       const result = executeGraph(graph, emptyCtx());
@@ -1124,8 +1131,8 @@ describe('Flow control nodes', () => {
         nodes: [cond, branch, retTrue, retFalse],
         edges: [
           makeEdge('cond', 'output', 'br', 'condition'),
-          makeEdge('br', 'true', 'rt', 'input'),
-          makeEdge('br', 'false', 'rf', 'input'),
+          makeEdge('br', 'true', 'rt', 'value'),
+          makeEdge('br', 'false', 'rf', 'value'),
         ],
       };
       const result = executeGraph(graph, emptyCtx());
@@ -1178,7 +1185,7 @@ describe('Flow control nodes', () => {
       expect(result.output).toBe('built-value');
     });
 
-    it('accepts input on the "input" handle as well', () => {
+    it('reports an error when connected to anything but the value port', () => {
       const input = makeNode('in', 'literal_value', { value: 'from-input' });
       const ret = makeNode('r', 'return_builder');
       const graph: NodeGraph = {
@@ -1186,7 +1193,8 @@ describe('Flow control nodes', () => {
         edges: [makeEdge('in', 'output', 'r', 'input')],
       };
       const result = executeGraph(graph, emptyCtx());
-      expect(result.output).toBe('from-input');
+      expect(result.success).toBe(false);
+      expect(result.output).toBeNull();
     });
 
     it('coerces numeric value to string', () => {
@@ -1224,7 +1232,7 @@ describe('Flow control nodes', () => {
       expect(result.output).toBe('TRUE_PATH');
     });
 
-    it('takes a fallback input if neither true nor false is provided', () => {
+    it('ignores ports other than true and false', () => {
       const input = makeNode('in', 'literal_value', { value: 'fallback' });
       const mg = makeNode('mg', 'merge');
       const graph: NodeGraph = {
@@ -1232,7 +1240,7 @@ describe('Flow control nodes', () => {
         edges: [makeEdge('in', 'output', 'mg', 'input')],
       };
       const result = executeGraph(graph, emptyCtx());
-      expect(result.output).toBe('fallback');
+      expect(result.output).toBeNull();
     });
   });
 });
@@ -1702,8 +1710,8 @@ describe('Graph execution', () => {
         nodes: [cond, branch, trueRet, falseRet],
         edges: [
           makeEdge('cond', 'output', 'br', 'condition'),
-          makeEdge('br', 'true', 'tr', 'input'),
-          makeEdge('br', 'false', 'fr', 'input'),
+          makeEdge('br', 'true', 'tr', 'value'),
+          makeEdge('br', 'false', 'fr', 'value'),
         ],
       };
       const result = executeGraph(graph, emptyCtx());
@@ -2258,7 +2266,7 @@ describe('replace_pattern node', () => {
 
   it('replaces first match only without global flag', () => {
     const input = makeNode('in', 'literal_value', { value: 'aaa' });
-    const rp = makeNode('rp', 'replace_pattern', { pattern: 'a', replaceWith: 'b', flags: '' });
+    const rp = makeNode('rp', 'replace_pattern', { pattern: 'a', replaceWith: 'b', flags: 'u' });
     const graph: NodeGraph = {
       nodes: [input, rp],
       edges: [makeEdge('in', 'output', 'rp', 'input')],
@@ -2289,7 +2297,7 @@ describe('replace_pattern node', () => {
     expect(result.output).toBe('hi hi hi');
   });
 
-  it('handles empty pattern gracefully', () => {
+  it('reports an empty pattern as an error', () => {
     const input = makeNode('in', 'literal_value', { value: 'test' });
     const rp = makeNode('rp', 'replace_pattern', { pattern: '', replaceWith: 'X', flags: '' });
     const graph: NodeGraph = {
@@ -2297,8 +2305,7 @@ describe('replace_pattern node', () => {
       edges: [makeEdge('in', 'output', 'rp', 'input')],
     };
     const result = executeGraph(graph, emptyCtx());
-    // Empty regex matches the empty string at the start, so it prepends 'X'
-    expect(result.success).toBe(true);
-    expect(typeof result.output).toBe('string');
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('pattern is empty');
   });
 });

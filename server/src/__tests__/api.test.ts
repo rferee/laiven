@@ -631,9 +631,9 @@ describe('Rules', () => {
         },
         {
           id: 'n2',
-          type: 'is_not_empty',
+          type: 'length_compare',
           position: { x: 200, y: 0 },
-          data: {},
+          data: { operator: 'greater_than', value: 0 },
         },
         {
           id: 'n3',
@@ -1848,7 +1848,7 @@ describe('Auth Endpoints', () => {
     expect(body.name).toBe('Test Key');
     expect(body.key).toBeDefined();
     expect(body.key.startsWith('lv_')).toBe(true);
-    expect(body.prefix).toBeDefined();
+    expect(body.keyPrefix).toBeDefined();
     createdApiKeyId = body.id;
   });
 

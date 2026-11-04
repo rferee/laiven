@@ -27,6 +27,10 @@ export function getNodeExecutor(type: string): NodeExecutor | undefined {
   return registry.get(type)?.execute;
 }
 
+export function getNodeDefinition(type: string): NodeDefinition | undefined {
+  return registry.get(type);
+}
+
 /** Returns all node definitions in their JSON-serializable form (no
  * execute function) for consumption by the frontend. */
 export function getPublicNodeDefinitions(): NodeDefinitionPublic[] {

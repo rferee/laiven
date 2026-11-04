@@ -91,7 +91,7 @@ describe('Rules — Extended', () => {
       expect(res.statusCode).toBe(400);
     });
 
-    it('3. testing rule with no return_rule node — pass derived from last output', async () => {
+    it('3. testing rule with no return_rule node cannot be evaluated', async () => {
       const rule = await createRule('test-rule-no-return-node', {
         nodes: [
           { id: 'a1', type: 'attribute_input', position: pos(0, 0), data: { attributeIdentifier: 'word' } },
@@ -99,13 +99,11 @@ describe('Rules — Extended', () => {
         edges: [],
       });
 
-      // attribute_input outputs "hello" which is truthy => pass: true
+      // An intermediate output is never the result of a rule
       const result = await testRule(rule.id, { word: 'hello' });
-      expect(result.pass).toBe(true);
-
-      // Empty string is falsy => pass: false
-      const result2 = await testRule(rule.id, { word: '' });
-      expect(result2.pass).toBe(false);
+      expect(result.status).toBe('error');
+      expect(result.errorCode).toBe('no_terminal');
+      expect(result.pass).toBe(false);
 
       await deleteRule(rule.id);
     });
@@ -120,9 +118,11 @@ describe('Rules — Extended', () => {
         edges: [], // No edges — all disconnected
       });
 
-      // return_rule with no pass input defaults to true (node.data.pass ?? true)
+      // A return_rule with no edges reports nothing, so the rule is not evaluated
       const result = await testRule(rule.id, { word: 'hello' });
-      expect(result.pass).toBe(true);
+      expect(result.status).toBe('error');
+      expect(result.errorCode).toBe('no_terminal');
+      expect(result.pass).toBe(false);
 
       await deleteRule(rule.id);
     });

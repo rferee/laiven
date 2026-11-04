@@ -1,4 +1,5 @@
 import type { NodeDefinition } from '../types.js';
+import { collectInputs, toBool } from '../coerce.js';
 
 const logicNodes: NodeDefinition[] = [
   {
@@ -13,15 +14,7 @@ const logicNodes: NodeDefinition[] = [
     ],
     outputs: [{ id: 'output', label: 'Result', type: 'boolean' }],
     execute: (_node, inputs) => {
-      const values: boolean[] = [];
-      for (let i = 0; i < 10; i++) {
-        const key = `input_${i}`;
-        if (inputs[key] !== undefined) values.push(Boolean(inputs[key]));
-      }
-      if (values.length === 0) {
-        if (inputs.a !== undefined) values.push(Boolean(inputs.a));
-        if (inputs.b !== undefined) values.push(Boolean(inputs.b));
-      }
+      const values = collectInputs(inputs, ['a', 'b']).map(toBool);
       return { output: values.length > 0 && values.every(v => v) };
     },
   },
@@ -38,16 +31,7 @@ const logicNodes: NodeDefinition[] = [
     ],
     outputs: [{ id: 'output', label: 'Result', type: 'boolean' }],
     execute: (_node, inputs) => {
-      const values: boolean[] = [];
-      for (let i = 0; i < 10; i++) {
-        const key = `input_${i}`;
-        if (inputs[key] !== undefined) values.push(Boolean(inputs[key]));
-      }
-      if (values.length === 0) {
-        if (inputs.a !== undefined) values.push(Boolean(inputs.a));
-        if (inputs.b !== undefined) values.push(Boolean(inputs.b));
-      }
-      return { output: values.some(v => v) };
+      return { output: collectInputs(inputs, ['a', 'b']).some(toBool) };
     },
   },
 
@@ -60,7 +44,8 @@ const logicNodes: NodeDefinition[] = [
     inputs: [{ id: 'input', label: 'Input', type: 'boolean' }],
     outputs: [{ id: 'output', label: 'Result', type: 'boolean' }],
     execute: (_node, inputs) => {
-      return { output: !Boolean(inputs.input) };
+      if (inputs.input === undefined) throw new Error('The Input is not connected');
+      return { output: !toBool(inputs.input) };
     },
   },
 ];

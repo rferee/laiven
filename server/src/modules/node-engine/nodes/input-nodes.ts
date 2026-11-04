@@ -1,4 +1,23 @@
-import type { NodeDefinition } from '../types.js';
+import type { NodeDefinition, VariableContext } from '../types.js';
+import { normalizeValue, ownGet, readNumber } from '../coerce.js';
+
+// Variable items are stored as text, so they take their declared type here.
+function parseVariableItem(item: unknown, variable: VariableContext, name: string): unknown {
+  if (variable.dataType === 'integer' && typeof item === 'string') {
+    const number = Number(item);
+    if (item.trim() === '' || !Number.isInteger(number)) {
+      throw new Error(`Variable "${name}" holds "${item.slice(0, 40)}", which is not a whole number`);
+    }
+    return number;
+  }
+  if (variable.dataType === 'boolean' && typeof item === 'string') {
+    if (item !== 'true' && item !== 'false') {
+      throw new Error(`Variable "${name}" holds "${item.slice(0, 40)}", which is not true or false`);
+    }
+    return item === 'true';
+  }
+  return normalizeValue(item);
+}
 
 const inputNodes: NodeDefinition[] = [
   {
@@ -12,8 +31,7 @@ const inputNodes: NodeDefinition[] = [
     configFields: [{ key: 'attributeIdentifier', label: 'Attribute', type: 'attribute' }],
     execute: (node, _inputs, context) => {
       const identifier = node.data.attributeIdentifier as string;
-      const value = context.attributeValues[identifier] ?? null;
-      return { output: value };
+      return { output: normalizeValue(ownGet(context.attributeValues, identifier) ?? null) };
     },
   },
 
@@ -28,8 +46,7 @@ const inputNodes: NodeDefinition[] = [
     configFields: [{ key: 'derivativeIdentifier', label: 'Derivative', type: 'text' }],
     execute: (node, _inputs, context) => {
       const identifier = node.data.derivativeIdentifier as string;
-      const value = context.derivativeValues?.[identifier] ?? null;
-      return { output: value };
+      return { output: normalizeValue(ownGet(context.derivativeValues, identifier) ?? null) };
     },
   },
 
@@ -57,16 +74,17 @@ const inputNodes: NodeDefinition[] = [
 
       switch (valueType) {
         case 'integer': {
-          if (raw === null || raw === undefined || raw === '') return { output: 0 };
-          const n = Number(raw);
-          return { output: Number.isNaN(n) ? 0 : n };
+          const n = readNumber(raw, 'Literal value');
+          if (!Number.isInteger(n)) throw new Error(`Literal value must be a whole number, got "${String(raw)}"`);
+          return { output: n };
         }
         case 'boolean':
           return { output: raw === true || raw === 'true' };
         case 'string':
-          return { output: raw === null || raw === undefined ? '' : String(raw) };
+          return { output: raw === null || raw === undefined ? '' : normalizeValue(String(raw)) };
         default:
-          return { output: raw ?? null };
+          // No valueType specified — pass through raw value preserving its type
+          return { output: normalizeValue(raw ?? null) };
       }
     },
   },
@@ -82,13 +100,13 @@ const inputNodes: NodeDefinition[] = [
     configFields: [{ key: 'variableName', label: 'Variable', type: 'variable' }],
     execute: (node, _inputs, context) => {
       const name = node.data.variableName as string;
-      const variable = context.variables?.[name];
+      const variable = ownGet(context.variables, name);
       if (!variable) return { output: null };
       // Constants return the single value; arrays return the list
       if (variable.kind === 'constant') {
-        return { output: variable.items[0] ?? null };
+        return { output: parseVariableItem(variable.items[0] ?? null, variable, name) };
       }
-      return { output: variable.items };
+      return { output: variable.items.map(item => parseVariableItem(item, variable, name)) };
     },
   },
 ];

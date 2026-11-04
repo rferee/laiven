@@ -1,0 +1,105 @@
+// Shared value handling for node executors, so that Unicode and validation
+// rules live in one place. A "character" is a grapheme cluster, and all text
+// is compared and produced in NFC.
+
+const segmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+
+export function graphemes(text: string): string[] {
+  if (PRINTABLE_ASCII.test(text)) return text.split('');
+  return Array.from(segmenter.segment(text), part => part.segment);
+}
+
+/** NFC-normalizes strings, including those inside lists. */
+export function normalizeValue(value: unknown): unknown {
+  if (typeof value === 'string') return value.normalize('NFC');
+  if (Array.isArray(value)) return value.map(normalizeValue);
+  return value;
+}
+
+export function asString(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value.normalize('NFC');
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    throw new Error('Expected text but received an object');
+  }
+  return String(value).normalize('NFC');
+}
+
+/** Reads a list port. A single value counts as a list of one. */
+export function asList(value: unknown): unknown[] {
+  if (value === null || value === undefined) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+export function toBool(value: unknown): boolean {
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    return value !== '' && text !== 'false' && text !== '0';
+  }
+  if (Array.isArray(value)) return value.length > 0;
+  return Boolean(value);
+}
+
+export function isEmptyValue(value: unknown): boolean {
+  return value === null || value === undefined || value === '';
+}
+
+/** Equality for graph values: compared as NFC strings, and every kind of empty is equal. */
+export function valuesEqual(a: unknown, b: unknown): boolean {
+  if (isEmptyValue(a) || isEmptyValue(b)) return isEmptyValue(a) && isEmptyValue(b);
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b)
+      && a.length === b.length
+      && a.every((item, index) => valuesEqual(item, b[index]));
+  }
+  if (typeof a === 'object' || typeof b === 'object') return a === b;
+  return asString(a) === asString(b);
+}
+
+function describeValue(value: unknown): string {
+  return String(value).slice(0, 40);
+}
+
+function isBlank(value: unknown): boolean {
+  return value === null || value === undefined || (typeof value === 'string' && value.trim() === '');
+}
+
+/** Reads a required number. A field that was never filled in or was cleared counts as 0. */
+export function readNumber(value: unknown, label: string): number {
+  if (isBlank(value)) return 0;
+  const number = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+  if (!Number.isFinite(number)) throw new Error(`${label} must be a number, got "${describeValue(value)}"`);
+  return number;
+}
+
+/** Reads a count or index: a non-negative whole number. */
+export function readCount(value: unknown, label: string): number {
+  const number = readNumber(value, label);
+  if (!Number.isInteger(number) || number < 0) {
+    throw new Error(`${label} must be a non-negative whole number, got "${describeValue(value)}"`);
+  }
+  return number;
+}
+
+/** Looks up a key without reaching inherited properties such as "constructor". */
+export function ownGet<T>(record: Record<string, T> | null | undefined, key: string): T | undefined {
+  if (record === null || typeof record !== 'object') return undefined;
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+const VARIADIC_HANDLE = /^input_(\d+)$/;
+
+export function isVariadicHandle(handle: string): boolean {
+  return VARIADIC_HANDLE.test(handle);
+}
+
+/** Values of the named ports followed by every input_N port in numeric order. */
+export function collectInputs(inputs: Record<string, unknown>, ports: string[]): unknown[] {
+  const variadic = Object.keys(inputs)
+    .filter(isVariadicHandle)
+    .sort((a, b) => Number(a.slice(6)) - Number(b.slice(6)));
+  return [...ports, ...variadic]
+    .map(handle => inputs[handle])
+    .filter(value => value !== undefined);
+}

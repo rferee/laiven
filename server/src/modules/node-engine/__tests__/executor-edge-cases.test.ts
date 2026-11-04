@@ -1,6 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { executeGraph, executeRule, executeBuilder } from '../executor.js';
+import { executeGraph as runGraph, executeRule, executeBuilder } from '../executor.js';
 import type { GraphNode, GraphEdge, NodeGraph, ExecutionContext } from '../types.js';
+
+// Most node tests have no return node and look at what the last node produced,
+// which production code deliberately never treats as a result.
+function executeGraph(graph: NodeGraph, context: ExecutionContext) {
+  const result = runGraph(graph, context);
+  if (!result.success || result.terminal) return result;
+  const last = [...result.trace].reverse().find(step => step.status === 'success' && step.outputs.output !== undefined);
+  return { ...result, output: last?.outputs.output ?? null };
+}
 
 function makeNode(id: string, type: string, data: Record<string, unknown> = {}): GraphNode {
   return { id, type, position: { x: 0, y: 0 }, data };
@@ -199,11 +208,13 @@ describe('matches_pattern edge cases', () => {
     expect(result.pass).toBe(false);
   });
 
-  it('invalid regex pattern returns false without throwing', () => {
-    // Regex error is silently caught — no error info in trace (known limitation)
+  it('invalid regex pattern is an evaluation error, not a failed match', () => {
     const graph = buildPatternGraph('[invalid', 'hello');
     const result = executeRule(graph, emptyCtx());
+    expect(result.status).toBe('error');
     expect(result.pass).toBe(false);
+    expect(result.errorCode).toBe('node_error');
+    expect(result.error).toContain('Invalid regular expression');
   });
 
   it('with flags "i": ^hello$ matches "HELLO"', () => {
@@ -250,18 +261,24 @@ describe('replace_pattern edge cases', () => {
     expect(result.value).toBe('bonono');
   });
 
-  it('without global flag (empty flags): replaces only first "a" in "banana" → "bonana"', () => {
-    // Override default 'g' with empty string to get non-global replacement
-    const graph = buildReplaceGraph('a', 'o', 'banana', '');
+  it('without global flag: replaces only first "a" in "banana" → "bonana"', () => {
+    const graph = buildReplaceGraph('a', 'o', 'banana', 'u');
     const result = executeBuilder(graph, emptyCtx());
     expect(result.value).toBe('bonana');
   });
 
-  it('invalid regex pattern returns original string gracefully', () => {
-    // Regex error is silently caught — no error info in trace (known limitation)
+  it('empty flags mean the same as unset flags', () => {
+    const graph = buildReplaceGraph('a', 'o', 'banana', '');
+    const result = executeBuilder(graph, emptyCtx());
+    expect(result.value).toBe('bonono');
+  });
+
+  it('invalid regex pattern is an evaluation error, not an unchanged string', () => {
     const graph = buildReplaceGraph('[invalid', 'x', 'hello');
     const result = executeBuilder(graph, emptyCtx());
-    expect(result.value).toBe('hello');
+    expect(result.status).toBe('error');
+    expect(result.value).toBeNull();
+    expect(result.error).toContain('Invalid regular expression');
   });
 });
 
@@ -295,10 +312,7 @@ describe('concatenate edge cases', () => {
     expect(result.value).toBe('solo');
   });
 
-  it('with 3 inputs via input_0/input_1/input_2 concatenates with default empty separator', () => {
-    // Note: separator from node.data is ignored — only inputs.separator (edge) is used
-    // concatenate reads separator from inputs.separator (not node.data.separator),
-    // so without an edge for separator it defaults to ''
+  it('with 3 inputs via input_0/input_1/input_2 joins with the configured separator', () => {
     const graph = makeGraph(
       [
         makeNode('l0', 'literal_value', { value: 'a' }),
@@ -315,8 +329,7 @@ describe('concatenate edge cases', () => {
       ],
     );
     const result = executeBuilder(graph, emptyCtx());
-    // separator is read from inputs.separator which is undefined (no edge), so defaults to ''
-    expect(result.value).toBe('abc');
+    expect(result.value).toBe('a-b-c');
   });
 
   it('with empty separator concatenates directly', () => {
@@ -389,8 +402,7 @@ describe('get_first_n / get_last_n edge cases', () => {
     expect(result.value).toBe('hi');
   });
 
-  it('get_last_n with n=0 returns full string (slice(-0) is same as slice(0))', () => {
-    // In JS, -0 === 0, so slice(-0) === slice(0) which returns the whole string
+  it('get_last_n with n=0 returns an empty string', () => {
     const graph = makeGraph(
       [
         makeNode('lit', 'literal_value', { value: 'hi' }),
@@ -403,13 +415,12 @@ describe('get_first_n / get_last_n edge cases', () => {
       ],
     );
     const result = executeBuilder(graph, emptyCtx());
-    expect(result.value).toBe('hi');
+    expect(result.value).toBe('');
   });
 });
 
 describe('substring edge cases', () => {
-  it('start > end: JS substring() swaps the arguments', () => {
-    // JS String.substring(5, 2) is equivalent to substring(2, 5), returning 'llo'
+  it('start > end gives an empty string', () => {
     const graph = makeGraph(
       [
         makeNode('lit', 'literal_value', { value: 'hello' }),
@@ -422,8 +433,7 @@ describe('substring edge cases', () => {
       ],
     );
     const result = executeBuilder(graph, emptyCtx());
-    // substring(5,2) swaps to substring(2,5) = 'llo'
-    expect(result.value).toBe('llo');
+    expect(result.value).toBe('');
   });
 
   it('start past string length returns empty string', () => {
@@ -442,7 +452,7 @@ describe('substring edge cases', () => {
     expect(result.value).toBe('');
   });
 
-  it('negative start behaves gracefully', () => {
+  it('negative start is an error', () => {
     const graph = makeGraph(
       [
         makeNode('lit', 'literal_value', { value: 'hello' }),
@@ -455,8 +465,8 @@ describe('substring edge cases', () => {
       ],
     );
     const result = executeBuilder(graph, emptyCtx());
-    // JS substring() treats negative as 0, so substring(-3) = substring(0) = full string
-    expect(typeof result.value === 'string').toBe(true);
+    expect(result.status).toBe('error');
+    expect(result.value).toBeNull();
   });
 });
 
@@ -712,6 +722,7 @@ describe('Graph-level edge cases', () => {
     );
     const result = executeRule(graph, emptyCtx());
     expect(result.pass).toBe(true);
+    expect(result.message).toBe('first');
   });
 
   it('deep graph: chain 10+ append nodes without crashing', () => {

@@ -1,4 +1,5 @@
 import type { NodeDefinition } from '../types.js';
+import { asString, toBool } from '../coerce.js';
 
 const flowNodes: NodeDefinition[] = [
   {
@@ -16,12 +17,12 @@ const flowNodes: NodeDefinition[] = [
       { id: 'false', label: 'False', type: 'any' },
     ],
     execute: (_node, inputs) => {
-      const condition = Boolean(inputs.condition);
-      if (condition) {
-        return { true: inputs.value ?? true, _branch: 'true' };
-      } else {
-        return { false: inputs.value ?? false, _branch: 'false' };
-      }
+      const condition = toBool(inputs.condition);
+      const branch = condition ? 'true' : 'false';
+      // Only an unconnected value defaults to the condition: a connected empty
+      // value has to stay empty instead of turning into the text "true".
+      const value = inputs.value === undefined ? condition : inputs.value;
+      return { [branch]: value, _branch: branch };
     },
   },
 
@@ -29,15 +30,25 @@ const flowNodes: NodeDefinition[] = [
     type: 'return_rule',
     label: 'Return (Rule)',
     category: 'Flow Control',
+    terminal: 'rule',
     description:
-      'Terminal node for a rule graph. Outputs pass (true) or fail (false) based on the boolean input, and can carry an optional message shown to the user when a required rule fails.',
-    inputs: [{ id: 'pass', label: 'Pass', type: 'boolean' }],
+      'Terminal node for a rule graph. Outputs pass (true) or fail (false) based on the boolean input, and can carry an optional message shown to the user when a required rule fails. Pass must be connected: a rule with an unconnected return cannot be evaluated.',
+    inputs: [
+      { id: 'pass', label: 'Pass', type: 'boolean' },
+      { id: 'message', label: 'Message', type: 'string' },
+    ],
     outputs: [],
     configFields: [{ key: 'message', label: 'Message', type: 'text' }],
     execute: (node, inputs) => {
-      const pass = inputs.pass !== undefined ? Boolean(inputs.pass) : Boolean(node.data.pass ?? true);
-      const message = inputs.message ?? node.data.message ?? '';
-      return { output: pass, message: String(message), _terminal: true, _type: 'rule' };
+      let pass: boolean;
+      if (inputs.pass !== undefined) {
+        pass = toBool(inputs.pass);
+      } else if (typeof node.data.pass === 'boolean') {
+        pass = node.data.pass;
+      } else {
+        throw new Error('The Pass input is not connected');
+      }
+      return { output: pass, message: asString(inputs.message ?? node.data.message), _terminal: true, _type: 'rule' };
     },
   },
 
@@ -45,13 +56,14 @@ const flowNodes: NodeDefinition[] = [
     type: 'return_builder',
     label: 'Return (Builder)',
     category: 'Flow Control',
+    terminal: 'builder',
     description:
       'Terminal node for a builder graph. Outputs the final constructed string that becomes the derivative value for the current word.',
     inputs: [{ id: 'value', label: 'Value', type: 'string' }],
     outputs: [],
     execute: (_node, inputs) => {
-      const value = inputs.value ?? inputs.input ?? '';
-      return { output: String(value), _terminal: true, _type: 'builder' };
+      if (inputs.value === undefined) throw new Error('The Value input is not connected');
+      return { output: asString(inputs.value), _terminal: true, _type: 'builder' };
     },
   },
 
@@ -67,8 +79,7 @@ const flowNodes: NodeDefinition[] = [
     ],
     outputs: [{ id: 'output', label: 'Output', type: 'any' }],
     execute: (_node, inputs) => {
-      const value = inputs.true ?? inputs.false ?? inputs.input ?? null;
-      return { output: value };
+      return { output: inputs.true ?? inputs.false ?? null };
     },
   },
 ];
