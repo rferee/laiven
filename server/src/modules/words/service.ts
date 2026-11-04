@@ -185,9 +185,15 @@ async function findUniqueConflict(
       }
       break;
     }
-    case 'one_of':
-      conditions.push(eq(wordAttributeValues.oneOfValue, value as string));
+    case 'one_of': {
+      const str = value as string;
+      if (attr.uniqueMode === 'case_insensitive') {
+        conditions.push(sql`lower(${wordAttributeValues.oneOfValue}) = lower(${str})`);
+      } else {
+        conditions.push(eq(wordAttributeValues.oneOfValue, str));
+      }
       break;
+    }
     case 'integer':
       conditions.push(eq(wordAttributeValues.integerValue, value as number));
       break;
@@ -1013,6 +1019,7 @@ export async function applyDerivativeChanges(
   }
 }
 
+/** Rows of live types only: a deleted type's values stay behind, but aren't part of the word. */
 export async function loadStoredDerivatives(
   executor: DbExecutor,
   wordIds: string[],
@@ -1028,7 +1035,8 @@ export async function loadStoredDerivatives(
     applicable: wordDerivatives.applicable,
   })
     .from(wordDerivatives)
-    .where(inArray(wordDerivatives.wordId, wordIds));
+    .innerJoin(derivativeTypes, eq(wordDerivatives.derivativeTypeId, derivativeTypes.id))
+    .where(and(inArray(wordDerivatives.wordId, wordIds), isNull(derivativeTypes.deletedAt)));
   for (const { wordId, ...row } of rows) {
     result.get(wordId)!.set(row.derivativeTypeId, row);
   }

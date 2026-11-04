@@ -156,7 +156,11 @@ async function assertNoDuplicateValues(tx: Transaction, attr: Attribute, type: A
         ? sql`lower(${wordAttributeValues.stringValue})`
         : sql`${wordAttributeValues.stringValue}`;
       break;
-    case 'one_of': value = sql`${wordAttributeValues.oneOfValue}`; break;
+    case 'one_of':
+      value = mode === 'case_insensitive'
+        ? sql`lower(${wordAttributeValues.oneOfValue})`
+        : sql`${wordAttributeValues.oneOfValue}`;
+      break;
     case 'integer': value = sql`${wordAttributeValues.integerValue}`; break;
     case 'boolean': value = sql`${wordAttributeValues.booleanValue}`; break;
     default: return;
