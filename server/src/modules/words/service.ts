@@ -957,6 +957,10 @@ export function computeWordDerivatives(
   return { upserts, deletes, issues, rows: [...next.values()] };
 }
 
+// A cascade batch can hold words times types rows, and PostgreSQL allows 65,535
+// parameters per statement.
+const DERIVATIVE_WRITE_CHUNK = 1000;
+
 /**
  * One upsert for every derivative write. The caller holds the word locks, and the SQL
  * still refuses to replace or remove a user-modified value with an automatic one:
@@ -967,8 +971,8 @@ export async function applyDerivativeChanges(
   changes: Array<{ wordId: string; upserts: StoredDerivative[]; deletes: string[] }>,
 ) {
   const rows = changes.flatMap((change) => change.upserts.map((row) => ({ wordId: change.wordId, ...row })));
-  if (rows.length > 0) {
-    await tx.insert(wordDerivatives).values(rows).onConflictDoUpdate({
+  for (let start = 0; start < rows.length; start += DERIVATIVE_WRITE_CHUNK) {
+    await tx.insert(wordDerivatives).values(rows.slice(start, start + DERIVATIVE_WRITE_CHUNK)).onConflictDoUpdate({
       target: [wordDerivatives.wordId, wordDerivatives.derivativeTypeId],
       set: {
         value: sql`CASE WHEN ${wordDerivatives.userModified} AND NOT excluded.user_modified THEN ${wordDerivatives.value} ELSE excluded.value END`,
@@ -980,10 +984,11 @@ export async function applyDerivativeChanges(
   }
 
   const pairs = changes.flatMap((change) => change.deletes.map((typeId) => sql`(${change.wordId}::uuid, ${typeId}::uuid)`));
-  if (pairs.length > 0) {
+  for (let start = 0; start < pairs.length; start += DERIVATIVE_WRITE_CHUNK) {
+    const chunk = pairs.slice(start, start + DERIVATIVE_WRITE_CHUNK);
     await tx.delete(wordDerivatives).where(and(
       eq(wordDerivatives.userModified, false),
-      sql`(${wordDerivatives.wordId}, ${wordDerivatives.derivativeTypeId}) IN (${sql.join(pairs, sql`, `)})`,
+      sql`(${wordDerivatives.wordId}, ${wordDerivatives.derivativeTypeId}) IN (${sql.join(chunk, sql`, `)})`,
     ));
   }
 }

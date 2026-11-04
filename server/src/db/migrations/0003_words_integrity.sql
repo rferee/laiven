@@ -54,6 +54,14 @@ ALTER TABLE "word_relations" ADD CONSTRAINT "wr_word_attr_target_unique" UNIQUE(
 DO $$
 BEGIN
 	IF getdatabaseencoding() = 'UTF8' THEN
+		-- Derivatives were generated from the old text, so these projects regenerate.
+		INSERT INTO "project_regeneration" ("project_id", "requested_generation")
+		SELECT DISTINCT w.project_id, 1
+		FROM "word_attribute_values" v
+		JOIN "words" w ON w.id = v.word_id
+		WHERE v.string_value IS NOT NULL
+			AND v.string_value <> regexp_replace(normalize(v.string_value, NFC), '^\s+|\s+$', '', 'g')
+		ON CONFLICT ("project_id") DO NOTHING;
 		UPDATE "word_attribute_values"
 		SET string_value = regexp_replace(normalize(string_value, NFC), '^\s+|\s+$', '', 'g')
 		WHERE string_value IS NOT NULL
@@ -63,4 +71,10 @@ BEGIN
 		WHERE value IS NOT NULL AND value <> normalize(value, NFC);
 	END IF;
 END $$;--> statement-breakpoint
+INSERT INTO "project_regeneration" ("project_id", "requested_generation")
+SELECT DISTINCT w.project_id, 1
+FROM "word_attribute_values" v
+JOIN "words" w ON w.id = v.word_id
+WHERE v.string_value = ''
+ON CONFLICT ("project_id") DO NOTHING;--> statement-breakpoint
 DELETE FROM "word_attribute_values" WHERE string_value = '';

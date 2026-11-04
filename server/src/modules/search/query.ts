@@ -82,6 +82,8 @@ interface ConditionTarget {
   kind: ValueKind;
   /** The word has a value here satisfying the predicate, which is given the value column. */
   has: (predicate?: (column: SQL) => SQL) => SQL;
+  /** Maps a normalized comparison text to how the value is stored. */
+  canonical?: (text: string) => string;
 }
 
 const attributeValue = alias(wordAttributeValues, 'condition_value');
@@ -124,6 +126,10 @@ function attributeTarget(attr: Attribute, projectId: string): ConditionTarget {
   return {
     label: attr.identifier,
     kind: attr.type === 'integer' ? 'integer' : attr.type === 'boolean' ? 'boolean' : 'text',
+    // one_of values are stored in their option's spelling, which may not be normalized.
+    canonical: attr.type === 'one_of'
+      ? (text) => attr.options?.find((option) => normalizeText(option) === text) ?? text
+      : undefined,
     has: (predicate) => exists(db.select({ one: sql`1` }).from(attributeValue).where(and(
       eq(attributeValue.wordId, words.id),
       eq(attributeValue.attributeId, attr.id),
@@ -180,7 +186,10 @@ function typedValue(target: ConditionTarget, value: unknown): SQL {
       if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
         throw badRequest(`${target.label} needs a text value`);
       }
-      return sql`${normalizeText(String(value))}::text`;
+      {
+        const text = normalizeText(String(value));
+        return sql`${target.canonical?.(text) ?? text}::text`;
+      }
   }
 }
 

@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, lte, sql } from 'drizzle-orm';
 import { db } from '../../db/connection.js';
 import { derivativeTypes, versions, wordDerivatives, words } from '../../db/schema/index.js';
 import { requireProjectAccess } from '../../middleware/auth.js';
@@ -113,8 +113,29 @@ async function resolveSnapshotValues(
       }
     }
   } else {
+    // This snapshot stores identifiers, which may have since moved to another attribute.
+    // Each one means whichever attribute held it when the snapshot was taken.
     const entries = Object.entries(snapshot.attributeValues ?? {});
-    const unmatched = entries.filter(([identifier]) => !attrByIdentifier.has(identifier)).map(([identifier]) => identifier);
+    const asOfSnapshot = new Map<string, string>();
+    if (entries.length > 0) {
+      const history = await tx.selectDistinctOn([versions.entityId], {
+        entityId: versions.entityId,
+        identifier: sql<string>`${versions.snapshot}->>'identifier'`,
+      })
+        .from(versions)
+        .where(and(
+          eq(versions.entityType, 'attribute'),
+          sql`${versions.snapshot}->>'projectId' = ${projectId}`,
+          lte(versions.createdAt, versionCreatedAt),
+        ))
+        .orderBy(versions.entityId, desc(versions.versionNumber));
+      for (const row of history) asOfSnapshot.set(row.identifier, row.entityId);
+    }
+    // Attributes with no version row that old yet, renamed before versioning covered them.
+    const unmatched = entries.map(([identifier]) => identifier).filter((identifier) => (
+      !asOfSnapshot.has(identifier)
+      && !(attrByIdentifier.get(identifier) && attrByIdentifier.get(identifier)!.createdAt <= versionCreatedAt)
+    ));
     const renamed = new Map<string, string>();
     if (unmatched.length > 0) {
       const history = await tx.selectDistinct({
@@ -130,8 +151,13 @@ async function resolveSnapshotValues(
       for (const row of history) renamed.set(row.identifier, row.entityId);
     }
     for (const [identifier, value] of entries) {
-      const attr = attrByIdentifier.get(identifier) ?? attrById.get(renamed.get(identifier) ?? '');
-      if (attr) {
+      const currentHolder = attrByIdentifier.get(identifier);
+      const attr = asOfSnapshot.has(identifier)
+        ? attrById.get(asOfSnapshot.get(identifier)!)
+        : currentHolder && currentHolder.createdAt <= versionCreatedAt
+          ? currentHolder
+          : attrById.get(renamed.get(identifier) ?? '');
+      if (attr && attr.createdAt <= versionCreatedAt) {
         values[attr.identifier] = value;
         restored.add(attr.id);
       } else {
