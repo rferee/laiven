@@ -82,10 +82,13 @@ interface StoredFilters {
   filters: string;
 }
 
-function filtersReference(filters: string): string {
-  let hash = 0;
-  for (let i = 0; i < filters.length; i += 1) hash = (Math.imul(hash, 31) + filters.charCodeAt(i)) | 0;
-  return `${STORED_FILTERS_PREFIX}${filters.length}-${(hash >>> 0).toString(36)}`;
+/**
+ * Random, because a reference outlives its entry: in history, in a link, in another tab.
+ * One derived from the filters could later name different ones. No secure context needed.
+ */
+function newFiltersReference(): string {
+  const bytes = window.crypto.getRandomValues(new Uint8Array(12));
+  return `${STORED_FILTERS_PREFIX}${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
 }
 
 function readAllStoredFilters(key: string): StoredFilters[] {
@@ -101,20 +104,26 @@ function readStoredFilters(key: string, reference: string): string | null {
   return readAllStoredFilters(key).find((entry) => entry.reference === reference)?.filters ?? null;
 }
 
-/** Newest first. Past the bound, or if the tab's storage fills up, the oldest make way. */
-function storeFilters(key: string, reference: string, filters: string) {
+/**
+ * Returns the reference to these filters, the one they already have if they are stored.
+ * Newest first. Past the bound, or if the tab's storage fills up, the oldest make way.
+ */
+function storeFilters(key: string, filters: string): string {
+  const stored = readAllStoredFilters(key);
+  const reference = stored.find((entry) => entry.filters === filters)?.reference ?? newFiltersReference();
   const entries = [
     { reference, filters },
-    ...readAllStoredFilters(key).filter((entry) => entry.reference !== reference),
+    ...stored.filter((entry) => entry.reference !== reference),
   ].slice(0, MAX_STORED_FILTERS);
   while (entries.length > 0) {
     try {
       session().setItem(key, JSON.stringify(entries));
-      return;
+      break;
     } catch {
       entries.pop();
     }
   }
+  return reference;
 }
 
 /** The search this URL holds. `filtersLost` is a reference to filters this tab doesn't have. */
@@ -158,9 +167,7 @@ function writeSearchParams(
   if (filters && filters.length <= MAX_FILTER_PARAM_LENGTH) {
     params.set('filters', filters);
   } else if (filters) {
-    const reference = filtersReference(filters);
-    storeFilters(storedFiltersKey, reference, filters);
-    params.set('filters', reference);
+    params.set('filters', storeFilters(storedFiltersKey, filters));
   }
   if (page > 1) params.set('page', String(page));
   if (pageSize !== DEFAULT_PAGE_SIZE) params.set('size', String(pageSize));
