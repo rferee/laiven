@@ -74,6 +74,13 @@ const DELETE_CONCURRENCY = 5;
 // beyond it stay in this tab's storage, and the URL only refers to them.
 const MAX_FILTER_PARAM_LENGTH = 4000;
 const STORED_FILTERS_PREFIX = 'stored:';
+// Earlier entries of the tab's history refer to theirs. The oldest go first past this.
+const MAX_STORED_FILTERS = 20;
+
+interface StoredFilters {
+  reference: string;
+  filters: string;
+}
 
 function filtersReference(filters: string): string {
   let hash = 0;
@@ -81,12 +88,32 @@ function filtersReference(filters: string): string {
   return `${STORED_FILTERS_PREFIX}${filters.length}-${(hash >>> 0).toString(36)}`;
 }
 
-function readStoredFilters(key: string, reference: string): string | null {
+function readAllStoredFilters(key: string): StoredFilters[] {
   try {
-    const stored = JSON.parse(readStored(session, key) ?? 'null') as { reference?: string; filters?: string } | null;
-    return stored?.reference === reference ? stored.filters ?? null : null;
+    const stored: unknown = JSON.parse(readStored(session, key) ?? '[]');
+    return Array.isArray(stored) ? (stored as StoredFilters[]) : [];
   } catch {
-    return null;
+    return [];
+  }
+}
+
+function readStoredFilters(key: string, reference: string): string | null {
+  return readAllStoredFilters(key).find((entry) => entry.reference === reference)?.filters ?? null;
+}
+
+/** Newest first. Past the bound, or if the tab's storage fills up, the oldest make way. */
+function storeFilters(key: string, reference: string, filters: string) {
+  const entries = [
+    { reference, filters },
+    ...readAllStoredFilters(key).filter((entry) => entry.reference !== reference),
+  ].slice(0, MAX_STORED_FILTERS);
+  while (entries.length > 0) {
+    try {
+      session().setItem(key, JSON.stringify(entries));
+      return;
+    } catch {
+      entries.pop();
+    }
   }
 }
 
@@ -132,7 +159,7 @@ function writeSearchParams(
     params.set('filters', filters);
   } else if (filters) {
     const reference = filtersReference(filters);
-    writeStored(session, storedFiltersKey, JSON.stringify({ reference, filters }));
+    storeFilters(storedFiltersKey, reference, filters);
     params.set('filters', reference);
   }
   if (page > 1) params.set('page', String(page));
