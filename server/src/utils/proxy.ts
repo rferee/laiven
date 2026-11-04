@@ -1,7 +1,7 @@
 import { BlockList, isIP } from 'net';
 
 type TrustFunction = (address: string, hop: number) => boolean;
-export type TrustProxySetting = false | number | string | TrustFunction;
+export type TrustProxySetting = false | string | TrustFunction;
 
 const privateNetworks = new BlockList();
 privateNetworks.addSubnet('127.0.0.0', 8, 'ipv4');
@@ -28,6 +28,15 @@ function isPrivateAddress(address: string | undefined): boolean {
  */
 export const trustPrivatePeerOnly: TrustFunction = (address, hop) => hop === 0 && isPrivateAddress(address);
 
+/**
+ * A hop count, for TRUST_PROXY=<n>. Fastify 5.12 treats a plain number as trusting
+ * nothing, since a count alone can't tell a proxy from a client that connected
+ * directly. So every counted hop also has to be on a private network: a public client
+ * reaching a proxy directly is the client, whatever X-Forwarded-For it sends.
+ */
+const trustPrivateHops = (count: number): TrustFunction =>
+  (address, hop) => hop < count && isPrivateAddress(address);
+
 const PROXY_ADDR_NAMES = new Set(['loopback', 'linklocal', 'uniquelocal']);
 
 function isValidProxyEntry(entry: string): boolean {
@@ -43,7 +52,7 @@ function isValidProxyEntry(entry: string): boolean {
  * Turns TRUST_PROXY into Fastify's `trustProxy` option:
  * - unset: trustPrivatePeerOnly
  * - `false` or `0`: trust nothing
- * - a positive integer: that many proxy hops in front of the server
+ * - a positive integer: that many proxy hops in front of the server, all on private networks
  * - a comma-separated list of IPs, CIDRs or loopback/linklocal/uniquelocal
  * `true` is refused because it makes the leftmost X-Forwarded-For entry, which the
  * client controls, the request IP.
@@ -55,7 +64,7 @@ export function parseTrustProxy(value: string | undefined): TrustProxySetting {
   if (setting === 'true') {
     throw new Error('"true" would trust client-supplied X-Forwarded-For; use a hop count or a list of proxy CIDRs');
   }
-  if (/^\d+$/.test(setting)) return Number(setting);
+  if (/^\d+$/.test(setting)) return trustPrivateHops(Number(setting));
   const entries = setting.split(',').map((entry) => entry.trim());
   const invalid = entries.find((entry) => !isValidProxyEntry(entry));
   if (invalid !== undefined) {

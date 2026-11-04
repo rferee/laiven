@@ -8,6 +8,8 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?set in .env, see .env.example}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env, see .env.example}
       POSTGRES_DB: ${POSTGRES_DB:?set in .env, see .env.example}
+    volumes:
+      - laiven-dev-postgres:/var/lib/postgresql/data
     networks:
       - laiven-internal
     healthcheck:
@@ -34,6 +36,8 @@ services:
         printf 'requirepass "%s"\n' "$$REDISCLI_AUTH" > /tmp/redis.conf;
         chown redis /tmp/redis.conf;
         exec docker-entrypoint.sh redis-server /tmp/redis.conf --appendonly yes
+    volumes:
+      - laiven-dev-redis:/data
     networks:
       - laiven-internal
     healthcheck:
@@ -48,3 +52,7 @@ services:
 networks:
   laiven-internal:
     driver: bridge
+
+volumes:
+  laiven-dev-postgres:
+  laiven-dev-redis:

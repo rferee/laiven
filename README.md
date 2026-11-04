@@ -24,7 +24,7 @@ docker build -t laiven-server ./server
 docker build -t laiven-client ./client
 ```
 
-Or use pre-built images from my GitLab instance and [docker-compose.deploy.yml](docker-compose.deploy.yml) as an example — copy it, fill in a `.env` based on [.env.example](.env.example), then run `docker compose -f docker-compose.deploy.yml up -d`.
+Or use pre-built images from my GitLab instance and [docker-compose.deploy.yml](docker-compose.deploy.yml) as an example — copy it, fill in a `.env` based on [.env.example](.env.example), including `LAIVEN_TAG`, then run `docker compose -f docker-compose.deploy.yml up -d`. Read the notes under [Deployment](#deployment-1) first: it needs HTTPS in front of it.
 
 ## Tech Stack
 
@@ -34,7 +34,7 @@ Or use pre-built images from my GitLab instance and [docker-compose.deploy.yml](
 - **Drizzle ORM** on PostgreSQL 16, with committed SQL migrations applied at server startup.
 - **ioredis** with a custom session store adapter backing `@fastify/session`.
 - **bcryptjs** for password hashing; API keys are stored as HMAC-SHA-256 hashes.
-- **@fastify/rate-limit** for per-IP throttling.
+- **@fastify/rate-limit** for per-user and per-IP throttling.
 - **Vitest** for unit and integration tests.
 
 ### Frontend (`client/`)
@@ -111,7 +111,7 @@ A derivative is a derived form of a word: past tense, plural, diminutive, partic
 
 When a word is created or edited, all applicable builders run automatically. If you manually edit a derivative value, it's marked as **user-modified** (shown with an * indicator) and never overwritten by the builder again — but the builder's would-be output is shown as a suggested value.
 
-When a builder graph or derivative type configuration is updated, **cascade regeneration** automatically re-runs all affected builders across the project. This creates `cascade` version entries for each updated word, and user-modified derivatives are preserved.
+When a builder graph or derivative type configuration is updated, **cascade regeneration** automatically re-runs all affected builders across the project. This creates `cascade` version entries for each updated word, and user-modified derivatives are preserved. The saving request waits for it up to 15 seconds; on a bigger project the run carries on in the background and reports its progress.
 
 ### Versioning
 
@@ -223,10 +223,10 @@ Default credentials created by the seed:
 
 ### Deployment
 
-- CI publishes `server` and `client` images under `$CI_REGISTRY_IMAGE`, tagged with the short commit SHA and the version, plus `latest` on `master`. Deploying them is a separate, manual step.
-- **HTTPS is required.** The server image defaults to `NODE_ENV=production`, where the session cookie is `Secure`. Over plain HTTP a login returns 200 but no cookie is stored, so the next request gets 401. Put a TLS-terminating proxy in front that sends `X-Forwarded-Proto: https`, or set `COOKIE_SECURE=false` only on a network you trust.
+- CI publishes `server` and `client` images under `$CI_REGISTRY_IMAGE`, tagged with the short commit SHA and the version, plus `latest` on `master`. Deploying them is a separate, manual step. Pin `LAIVEN_TAG` to a short SHA: it is the only one of those tags that never moves.
+- **HTTPS is required.** The server image defaults to `NODE_ENV=production`, where the session cookie is `Secure`. Over plain HTTP a login returns 200 but no cookie is stored, so the next request gets 401. Put a TLS-terminating proxy in front that sends `X-Forwarded-Proto: https`, or set `COOKIE_SECURE=false` only on a network you trust. `docker-compose.deploy.yml` publishes the client on `127.0.0.1` for a proxy on the same host; `WEB_BIND` changes that.
 - Set `TRUST_PROXY` to match the proxies in front of the server: `2` for an outer proxy plus the client image, `1` for the client image alone. `.env.example` explains the other values.
-- The server listens on `0.0.0.0:3001` and applies pending migrations at startup, with no backup step. `/api/health` reports whether PostgreSQL and Redis are reachable; `/api/health/live` only that the process is up.
+- The server listens on `0.0.0.0:3001` and applies pending migrations at startup, with no backup step, so back up before changing the tag; the header of `docker-compose.deploy.yml` has the command. `/api/health` reports whether PostgreSQL and Redis are reachable; `/api/health/live` only that the process is up.
 - The client image serves `client/dist` through Nginx on port 80 as a non-root user. `API_UPSTREAM` (default `laiven-server:3001`) is the server's `host:port` on the Docker network.
 
 ## Note

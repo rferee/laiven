@@ -210,7 +210,7 @@ async function registerApiDocs(app: FastifyInstance) {
           'Errors have the body `{ "error": "<message>", "code": "<CODE>" }`, plus',
           '`details` with one entry per field on validation errors.',
         ].join('\n'),
-        version: '1.0.0',
+        version: VERSION,
       },
       tags: [
         { name: 'Auth', description: 'Authentication, sessions, setup wizard, API keys' },

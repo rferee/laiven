@@ -14,7 +14,7 @@ laiven/
 └── .gitlab-ci.yml             # CI pipeline
 ```
 
-**Backend** runs on port 3001. **Frontend** dev server on 5173, production build served via Nginx/Caddy.
+**Backend** runs on port 3001. **Frontend** dev server on 5173, production build served via Nginx.
 
 ## Getting started (dev)
 
@@ -46,7 +46,7 @@ cd client && npm test
 
 ## Deployment
 
-- `docker-compose.deploy.yml` — example for production deployment, configured by a `.env`
+- `docker-compose.deploy.yml` — example for production deployment, configured by a `.env` beside it; `LAIVEN_TAG` is required, and every server setting in that file reaches the server
 - `.gitlab-ci.yml` — type-checks, tests, and builds and publishes Docker images; it does not deploy
 - Server listens on `0.0.0.0:3001` and applies migrations at startup; its image defaults to `NODE_ENV=production`, which requires HTTPS for logins to work
 - Client builds to `client/dist/`, served by Nginx on port 80 as a non-root user; `API_UPSTREAM` (default `laiven-server:3001`) points it at the server
