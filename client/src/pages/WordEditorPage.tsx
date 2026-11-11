@@ -106,6 +106,13 @@ function responseIssues(err: unknown): {
   return typeof body === 'object' && body !== null ? body : {};
 }
 
+/** The rules a refused change fails, as one line, or null when the response names none. */
+function refusedRules(err: unknown): string | null {
+  const { errors } = responseIssues(err);
+  if (!Array.isArray(errors) || errors.length === 0) return null;
+  return errors.map((e) => `${e.ruleName}: ${e.message ?? 'Validation failed'}`).join(' ');
+}
+
 /**
  * Sorts validation issues by the form field each one belongs to: a rule names
  * the attributes it read, a built-in check names its attribute. Issues that
@@ -447,6 +454,17 @@ function DerivativeRow({
     if (!isEditing) setEditValue(currentValue);
   }, [currentValue, isEditing]);
 
+  // A refusal names the rules that failed, which stay up until read.
+  const showFailure = (err: unknown, refused: string, fallback: string) => {
+    const rules = refusedRules(err);
+    notifications.show({
+      title: 'Error',
+      message: rules ? `${refused} ${rules}` : getApiErrorMessage(err, fallback),
+      color: 'red',
+      ...(rules ? { autoClose: false } : {}),
+    });
+  };
+
   const setValueMutation = useMutation({
     mutationFn: (value: string) =>
       setDerivativeValue(projectId, wordId, derivativeTypeId, value),
@@ -470,13 +488,7 @@ function DerivativeRow({
       await onUpdate?.(result.derivativeIssues ?? []);
       setIsEditing(false);
     },
-    onError: (err) => {
-      notifications.show({
-        title: 'Error',
-        message: getApiErrorMessage(err, 'Failed to update derivative value.'),
-        color: 'red',
-      });
-    },
+    onError: (err) => showFailure(err, "The word wouldn't pass its rules with this value.", 'Failed to update derivative value.'),
   });
 
   const resetMutation = useMutation({
@@ -491,13 +503,7 @@ function DerivativeRow({
       await onUpdate?.(result.derivativeIssues ?? []);
       setIsEditing(false);
     },
-    onError: (err) => {
-      notifications.show({
-        title: 'Error',
-        message: getApiErrorMessage(err, 'Failed to reset derivative value.'),
-        color: 'red',
-      });
-    },
+    onError: (err) => showFailure(err, "The word wouldn't pass its rules with the auto-generated value.", 'Failed to reset derivative value.'),
   });
 
   const closeEditor = () => {
@@ -1696,11 +1702,11 @@ export default function WordEditorPage() {
       restoreWordVersion(projectId!, wordId!, versionId),
     onSuccess: finishRestore,
     onError: (err) => {
-      const { errors } = responseIssues(err);
+      const rules = refusedRules(err);
       notifications.show({
         title: 'Could not restore this version',
-        message: Array.isArray(errors)
-          ? `It doesn't pass today's validation. ${errors.map((e) => `${e.ruleName}: ${e.message ?? 'Validation failed'}`).join(' ')}`
+        message: rules
+          ? `It doesn't pass today's validation. ${rules}`
           : getApiErrorMessage(err, 'Failed to restore version.'),
         color: 'red',
         autoClose: false,

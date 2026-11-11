@@ -99,6 +99,32 @@ describe('WordEditorPage derivatives', () => {
     expect(input).toBeDisabled();
     expect(input).toHaveValue('velaren');
   });
+
+  it('names the rules that refused a derivative value', async () => {
+    vi.mocked(apiClient.patch).mockRejectedValue({
+      isAxiosError: true,
+      response: {
+        status: 400,
+        data: {
+          error: 'Validation failed',
+          code: 'VALIDATION_ERROR',
+          errors: [{ ruleName: 'Ends in a vowel', message: 'Must end in a vowel', required: true, touchedAttributes: [] }],
+          warnings: [],
+        },
+      },
+    });
+    const user = userEvent.setup();
+    await renderAt('/projects/p1/words/w1', '/projects/:projectId/words/:wordId', () => import('@/pages/WordEditorPage'));
+
+    await user.click(await screen.findByText('velari'));
+    const input = screen.getByPlaceholderText('Enter derivative value...');
+    await user.clear(input);
+    await user.type(input, 'velarn');
+    const editor = input.closest<HTMLElement>('.mantine-Group-root')!;
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText(/Ends in a vowel: Must end in a vowel/)).toBeInTheDocument();
+  });
 });
 
 describe('VariablesPage form', () => {
