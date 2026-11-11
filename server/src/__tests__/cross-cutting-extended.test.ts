@@ -13,6 +13,7 @@ import {
 } from './helpers.js';
 import { db } from '../db/connection.js';
 import { words } from '../db/schema/index.js';
+import { env } from '../utils/env.js';
 
 let ctx: TestContext;
 let app: FastifyInstance;
@@ -482,6 +483,67 @@ describe('Cross-Cutting Concerns', () => {
         method: 'DELETE',
         url: `/api/v1/projects/${projectId}/attributes/${attrId}`,
       });
+    });
+  });
+
+  describe('Requests from another site', () => {
+    const CLIENT_ORIGIN = new URL(env.CLIENT_URL).origin;
+    let restoreUrl: string;
+
+    beforeAll(async () => {
+      const word = await createWord(app, adminCookies, projectId, {
+        word: uniqueName('csrfword'),
+        translation: 'csrf test',
+        word_type: 'Noun',
+      });
+      const versions = await inject(app, adminCookies, {
+        method: 'GET',
+        url: `/api/v1/projects/${projectId}/words/${word.id}/versions`,
+      });
+      const created = versions.json().items.find((v: any) => v.changeType === 'created');
+      restoreUrl = `/api/v1/projects/${projectId}/words/${word.id}/versions/${created.id}/restore`;
+    });
+
+    const restore = (headers: Record<string, string>) =>
+      inject(app, adminCookies, { method: 'POST', url: restoreUrl, headers });
+
+    it('22. refuses a bodyless POST from a sibling subdomain or another site', async () => {
+      for (const site of ['same-site', 'cross-site']) {
+        const res = await restore({ 'sec-fetch-site': site, origin: 'https://evil.localhost' });
+        expect(res.statusCode).toBe(403);
+        expect(res.json().code).toBe('FORBIDDEN');
+      }
+      const noOrigin = await restore({ 'sec-fetch-site': 'same-site' });
+      expect(noOrigin.statusCode).toBe(403);
+
+      const logout = await inject(app, adminCookies, {
+        method: 'POST',
+        url: '/api/v1/auth/logout',
+        headers: { 'sec-fetch-site': 'same-site', origin: 'https://evil.localhost' },
+      });
+      expect(logout.statusCode).toBe(403);
+      const me = await inject(app, adminCookies, { method: 'GET', url: '/api/v1/auth/me' });
+      expect(me.statusCode).toBe(200);
+    });
+
+    it('23. accepts the same origin, the configured client, and clients without Sec-Fetch-Site', async () => {
+      const sameOrigin = await restore({ 'sec-fetch-site': 'same-origin', origin: 'https://laiven.localhost' });
+      expect(sameOrigin.statusCode).toBe(200);
+
+      const client = await restore({ 'sec-fetch-site': 'same-site', origin: CLIENT_ORIGIN });
+      expect(client.statusCode).toBe(200);
+
+      const script = await restore({});
+      expect(script.statusCode).toBe(200);
+    });
+
+    it('24. leaves reads from another site to CORS', async () => {
+      const res = await inject(app, adminCookies, {
+        method: 'GET',
+        url: `/api/v1/projects/${projectId}/words`,
+        headers: { 'sec-fetch-site': 'cross-site', origin: 'https://evil.localhost' },
+      });
+      expect(res.statusCode).toBe(200);
     });
   });
 

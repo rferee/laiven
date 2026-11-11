@@ -8,7 +8,7 @@ import rateLimit from '@fastify/rate-limit';
 import { sql } from 'drizzle-orm';
 import { env } from './utils/env.js';
 import { VERSION } from './utils/version.js';
-import { errorHandler, notFoundHandler } from './utils/errors.js';
+import { errorHandler, forbidden, notFoundHandler } from './utils/errors.js';
 import { isMainModule } from './utils/is-main.js';
 import { globalRateLimit } from './utils/rate-limit.js';
 import { redis, closeRedis } from './db/redis.js';
@@ -110,6 +110,20 @@ export async function buildApp() {
     origin: env.CLIENT_URL,
     credentials: true,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
+  });
+
+  // SameSite=Lax doesn't keep the session cookie from a sibling subdomain, which is the
+  // same site, so a page there could send a cookie-authenticated POST that needs no
+  // body. Browsers say where a request comes from in Sec-Fetch-Site: one from another
+  // origin must come from CLIENT_URL. Clients that don't send it, such as scripts with
+  // an API key, are not affected.
+  const clientOrigin = new URL(env.CLIENT_URL).origin;
+  app.addHook('onRequest', async (request) => {
+    if (request.method === 'GET' || request.method === 'HEAD' || request.method === 'OPTIONS') return;
+    const site = request.headers['sec-fetch-site'];
+    if ((site === 'cross-site' || site === 'same-site') && request.headers.origin !== clientOrigin) {
+      throw forbidden('Requests from another site are not accepted');
+    }
   });
 
   // The session must be loaded before rate limiting so limits can be per user. Hooks
