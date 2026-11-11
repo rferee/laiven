@@ -870,6 +870,31 @@ describe('Search — Extended', () => {
     expect(body.total).toBeGreaterThanOrEqual(5);
     expect(body.items.length).toBeGreaterThanOrEqual(5);
   });
+
+  it('35. refuses conditions that list more values in all than one query can take', async () => {
+    const listing = (conditions: number) => ({
+      logic: 'AND',
+      children: Array.from({ length: conditions }, () => ({
+        type: 'attribute', field: 'word', operator: 'is_one_of', value: Array(1000).fill('x'),
+      })),
+    });
+
+    const tooMany = await inject(app, adminCookies, {
+      method: 'POST',
+      url: searchUrl(),
+      payload: { conditions: listing(70) },
+    });
+    expect(tooMany.statusCode).toBe(400);
+    expect(tooMany.json().error).toBe('Conditions may list at most 10000 values in all');
+
+    const atLimit = await inject(app, adminCookies, {
+      method: 'POST',
+      url: searchUrl(),
+      payload: { conditions: listing(10) },
+    });
+    expect(atLimit.statusCode).toBe(200);
+    expect(atLimit.json().total).toBe(0);
+  });
 });
 
 describe('Search — boolean attributes', () => {

@@ -14,6 +14,8 @@ export const MAX_OFFSET = 100_000;
 const MAX_CONDITION_DEPTH = 16;
 const MAX_CONDITION_NODES = 200;
 const MAX_ONE_OF_VALUES = 1000;
+// Each listed value is a query parameter, and the driver refuses a query with 65534 of them.
+const MAX_LISTED_VALUES = 10_000;
 
 const OPERATORS = [
   'equals', 'not_equals', 'contains', 'not_contains', 'starts_with', 'ends_with',
@@ -47,6 +49,7 @@ export interface WordPageRequest {
  */
 export function parseSearchConditions(raw: unknown): SearchCondition {
   let nodes = 0;
+  let listed = 0;
 
   const parse = (node: unknown, path: string, depth: number): SearchCondition => {
     if (depth > MAX_CONDITION_DEPTH) throw badRequest(`Conditions may nest at most ${MAX_CONDITION_DEPTH} levels`);
@@ -68,6 +71,10 @@ export function parseSearchConditions(raw: unknown): SearchCondition {
     if (type !== 'attribute' && type !== 'derivative') throw badRequest(`${path}.type must be attribute or derivative`);
     if (typeof field !== 'string' || field.length === 0) throw badRequest(`${path}.field is required`);
     if (!OPERATORS.includes(operator as Operator)) throw badRequest(`${path}.operator is not a known operator`);
+    if (Array.isArray(value)) {
+      listed += value.length;
+      if (listed > MAX_LISTED_VALUES) throw badRequest(`Conditions may list at most ${MAX_LISTED_VALUES} values in all`);
+    }
     return { type, field, operator: operator as Operator, value };
   };
 
