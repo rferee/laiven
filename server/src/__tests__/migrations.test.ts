@@ -401,6 +401,32 @@ describe('upgrading a 0.92.0-rc2 database', () => {
     expect(emailSchema.parse(await emailOf(renamed))).toBe(await emailOf(renamed));
   });
 
+  it('records no history when adopting a pushed database fails part way', async () => {
+    // A database pushed at today's schema adopts more than one migration.
+    const db = await createRc2Database('migrated');
+    await migrate();
+    await db.unsafe('DROP SCHEMA drizzle CASCADE');
+    await db.unsafe(`
+      CREATE SCHEMA drizzle;
+      CREATE TABLE drizzle.__drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint);
+      CREATE FUNCTION drizzle.fail_second() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations) THEN RAISE EXCEPTION 'interrupted'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER fail_second BEFORE INSERT ON drizzle.__drizzle_migrations
+        FOR EACH ROW EXECUTE FUNCTION drizzle.fail_second()`);
+
+    await expect(migrate()).rejects.toThrow(/interrupted/);
+    expect((await db`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`)[0].n).toBe(0);
+
+    // The next start adopts it as if nothing had happened.
+    await db.unsafe('DROP TRIGGER fail_second ON drizzle.__drizzle_migrations');
+    await migrate();
+    const history = await db`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`;
+    expect(history[0].n).toBe(readMigrationFiles({ migrationsFolder }).length);
+  });
+
   it('stops with nothing changed on a pushed schema that matches no migration', async () => {
     const db = await createRc2Database('pushed');
     await db.unsafe('ALTER TABLE users ADD COLUMN surprise text');

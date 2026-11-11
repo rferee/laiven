@@ -96,11 +96,19 @@ async function baselineSchemaWithoutHistory(sql: Sql, folder: string): Promise<v
     );
   }
 
-  await sql`CREATE SCHEMA IF NOT EXISTS drizzle`;
-  await sql`CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint)`;
-  for (const migration of migrations.slice(0, match + 1)) {
-    await sql`INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES (${migration.hash}, ${migration.folderMillis})`;
-  }
+  // All or nothing: with part of the history recorded, the next start would skip this
+  // and run migrations whose objects the schema already has.
+  // (postgres.js types a transaction as not callable, hence unsafe() with parameters.)
+  await sql.begin(async (tx) => {
+    await tx.unsafe('CREATE SCHEMA IF NOT EXISTS drizzle');
+    await tx.unsafe('CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint)');
+    for (const migration of migrations.slice(0, match + 1)) {
+      await tx.unsafe(
+        'INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1, $2)',
+        [migration.hash, migration.folderMillis],
+      );
+    }
+  });
   console.warn(`Database had no migration history; recorded migrations up to ${entries[match].tag} as applied.`);
 }
 
