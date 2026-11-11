@@ -1,10 +1,11 @@
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { Routes, Route, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { lazy, Suspense } from 'react';
 import { Center, Loader } from '@mantine/core';
 import ProtectedRoute from '@/components/ProtectedRoute';
 import AppLayout from '@/components/AppLayout';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import SessionWatcher from '@/components/SessionWatcher';
+import RegenerationWatcher from '@/components/RegenerationWatcher';
 
 // Pages
 import LoginPage from '@/pages/LoginPage';
@@ -41,8 +42,8 @@ export default function App() {
           <Route path="/login" element={<LoginPage />} />
           <Route path="/setup" element={<SetupPage />} />
 
-          {/* Protected routes */}
-          <Route element={<ProtectedRoute />}>
+          {/* Protected routes. A regeneration is followed across all of them. */}
+          <Route element={<ProtectedRoute><RegenerationWatcher /><Outlet /></ProtectedRoute>}>
             <Route path="/" element={<DashboardPage />} />
             <Route path="/profile" element={<ProfilePage />} />
             <Route path="/users" element={<ProtectedRoute requireAdmin><UsersPage /></ProtectedRoute>} />

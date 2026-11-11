@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { notifications } from '@mantine/notifications';
 import { logout } from '@/api/auth';
 import { announceSessionChange, forgetSessionUser } from '@/api/session';
+import { forgetRegenerationWatches } from '@/hooks/useRegenerationReport';
 import { getApiErrorMessage } from '@/utils/errors';
 
 /**
@@ -22,6 +23,7 @@ export function useLogout() {
     mutationFn: logout,
     onSuccess: () => {
       forgetSessionUser();
+      forgetRegenerationWatches();
       queryClient.clear();
       announceSessionChange({ type: 'logout' });
       navigate('/login');
