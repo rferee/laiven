@@ -61,6 +61,7 @@ const schema = z.object({
   RATE_LIMIT_ANON_MAX: integer(100, 1),
   RATE_LIMIT_INTERACTIVE_MAX: integer(600, 1),
   RATE_LIMIT_LOGIN_MAX: integer(10, 1),
+  RATE_LIMIT_GRAPH_TEST_MAX: integer(30, 1),
   LOGIN_MAX_FAILURES: integer(10, 1),
   LOGIN_FAILURE_WINDOW_SECONDS: integer(900, 1),
 });

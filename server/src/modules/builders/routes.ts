@@ -6,6 +6,7 @@ import { builders, derivativeTypes } from '../../db/schema/index.js';
 import { requireProjectAccess } from '../../middleware/auth.js';
 import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { DbExecutor } from '../../utils/project-scope.js';
+import { graphTestRateLimit } from '../../utils/rate-limit.js';
 import { projectParams } from '../../utils/validation.js';
 import {
   afterConfigChange, assertNotReferenced, assertUnchangedSince, buildTestContext, checkGraphForSave, configName,
@@ -126,6 +127,7 @@ export async function builderRoutes(app: FastifyInstance) {
   // Test builder
   app.post(`${projectPrefix}/builders/:id/test`, {
     schema: { tags: ['Builders'] },
+    config: { rateLimit: graphTestRateLimit },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
     const { projectId, id } = entityParams.parse(request.params);

@@ -40,3 +40,13 @@ export const interactiveRateLimit = {
   max: env.RATE_LIMIT_INTERACTIVE_MAX,
   timeWindow: '1 minute',
 };
+
+/**
+ * Route config for running a rule or builder on demand, per user or IP. A run, with a
+ * graph the caller may supply, can hold the event loop for up to MAX_EXECUTION_MS, and
+ * the client only runs one when asked to.
+ */
+export const graphTestRateLimit = {
+  max: env.RATE_LIMIT_GRAPH_TEST_MAX,
+  timeWindow: '1 minute',
+};

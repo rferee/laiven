@@ -11,6 +11,7 @@ import {
 import { requireProjectAccess } from '../../middleware/auth.js';
 import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { Transaction } from '../../utils/project-scope.js';
+import { graphTestRateLimit } from '../../utils/rate-limit.js';
 import { projectParams } from '../../utils/validation.js';
 import {
   afterConfigChange, assertUnchangedSince, assertUsableAsRequiredWordRule, buildTestContext, checkGraphForSave, configName,
@@ -265,6 +266,7 @@ export async function ruleRoutes(app: FastifyInstance) {
   // Test rule
   app.post(`${projectPrefix}/rules/:id/test`, {
     schema: { tags: ['Rules'] },
+    config: { rateLimit: graphTestRateLimit },
     preHandler: [await requireProjectAccess('viewer')],
   }, async (request) => {
     const { projectId, id } = entityParams.parse(request.params);
