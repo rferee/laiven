@@ -56,8 +56,16 @@ interface NodeGraphEditorProps {
   onStateChange?: (state: { graph: NodeGraph; dirty: boolean; mapDrafts: Record<string, string> }) => void;
 }
 
+const coordinate = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+
+// The server takes graphs from API clients without checking positions, and React Flow
+// throws on a node it can't place.
 function toFlowNodes(graph: NodeGraph): Node[] {
-  return graph.nodes.map((n) => ({ ...n, data: { ...n.data } }));
+  return graph.nodes.map((n) => ({
+    ...n,
+    position: { x: coordinate(n.position?.x), y: coordinate(n.position?.y) },
+    data: { ...n.data },
+  }));
 }
 
 export const NodeGraphEditor = forwardRef<NodeGraphEditorHandle, NodeGraphEditorProps>(function NodeGraphEditor({
