@@ -122,6 +122,8 @@ function attributeTarget(attr: Attribute, projectId: string): ConditionTarget {
     return {
       label: attr.identifier,
       kind: 'relation',
+      // A save takes word IDs in any case and stores them in lowercase, as uuid text is.
+      canonical: (text) => text.toLowerCase(),
       has: (predicate) => exists(liveRelations(projectId).where(and(
         eq(relationRow.wordId, words.id),
         eq(relationRow.attributeId, attr.id),

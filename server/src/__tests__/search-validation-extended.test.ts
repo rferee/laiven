@@ -966,6 +966,55 @@ describe('Search — boolean attributes', () => {
   });
 });
 
+describe('Search — relation attributes', () => {
+  let base: string;
+  const ids: Record<string, string> = {};
+
+  async function matches(field: string, operator: string, value: unknown) {
+    const res = await inject(app, adminCookies, {
+      method: 'POST',
+      url: `${base}/words/search`,
+      payload: { conditions: { logic: 'AND', children: [{ type: 'attribute', field, operator, value }] } },
+    });
+    expect(res.statusCode).toBe(200);
+    return res.json().items.map((word: any) => word.attributeValues.word).sort();
+  }
+
+  beforeAll(async () => {
+    const project = await inject(app, adminCookies, { method: 'POST', url: '/api/v1/projects', payload: { name: 'Relation search' } });
+    base = `/api/v1/projects/${project.json().id}`;
+    for (const payload of [
+      { name: 'Word', identifier: 'word', type: 'string' },
+      { name: 'Root', identifier: 'root', type: 'single_relation' },
+      { name: 'Kin', identifier: 'kin', type: 'multiple_relation' },
+    ]) {
+      const res = await inject(app, adminCookies, { method: 'POST', url: `${base}/attributes`, payload });
+      expect(res.statusCode).toBe(200);
+    }
+    for (const word of ['stem', 'other']) {
+      const res = await inject(app, adminCookies, { method: 'POST', url: `${base}/words`, payload: { attributeValues: { word } } });
+      expect(res.statusCode).toBe(200);
+      ids[word] = res.json().id;
+    }
+    // Saved with the IDs in uppercase, which a save accepts.
+    const res = await inject(app, adminCookies, {
+      method: 'POST',
+      url: `${base}/words`,
+      payload: { attributeValues: { word: 'branch', root: ids.stem.toUpperCase(), kin: [ids.other.toUpperCase()] } },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  // The IDs are stored in lowercase, and the search compared them as typed.
+  it.each(['lower', 'upper'] as const)('equals and is one of match a word ID in %s case', async (letterCase) => {
+    const id = (word: string) => (letterCase === 'upper' ? ids[word].toUpperCase() : ids[word]);
+    expect(await matches('root', 'equals', id('stem'))).toEqual(['branch']);
+    expect(await matches('root', 'not_equals', id('stem'))).toEqual(['other', 'stem']);
+    expect(await matches('kin', 'is_one_of', [id('other')])).toEqual(['branch']);
+    expect(await matches('kin', 'is_not_one_of', [id('other')])).toEqual(['other', 'stem']);
+  });
+});
+
 describe('Search — results follow writes', () => {
   it('a repeated search reflects a delete and a create straight away', async () => {
     const search = async () => {
