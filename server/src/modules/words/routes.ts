@@ -138,6 +138,7 @@ async function resolveSnapshotValues(
       const history = await tx.selectDistinctOn([versions.entityId], {
         entityId: versions.entityId,
         identifier: sql<string>`${versions.snapshot}->>'identifier'`,
+        changeType: versions.changeType,
       })
         .from(versions)
         .where(and(
@@ -146,7 +147,15 @@ async function resolveSnapshotValues(
           lte(versions.createdAt, versionCreatedAt),
         ))
         .orderBy(versions.entityId, desc(versions.versionNumber));
-      for (const row of history) asOfSnapshot.set(row.identifier, row.entityId);
+      // An attribute deleted by then had let go of its identifier, and a later one may
+      // have taken it. Of the rest, one that still exists wins.
+      const claims = new Map<string, number>();
+      for (const row of history) {
+        const claim = row.changeType === 'deleted' ? 0 : attrById.has(row.entityId) ? 2 : 1;
+        if (claim < (claims.get(row.identifier) ?? 0)) continue;
+        claims.set(row.identifier, claim);
+        asOfSnapshot.set(row.identifier, row.entityId);
+      }
     }
     // Attributes with no version row that old yet, renamed before versioning covered them.
     const unmatched = entries.map(([identifier]) => identifier).filter((identifier) => (

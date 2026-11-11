@@ -11,6 +11,9 @@ import {
   getAttributeId, getDerivativeTypeId, getBuilderId, createWord,
   type TestContext,
 } from './helpers.js';
+import { sql } from 'drizzle-orm';
+import { db } from '../db/connection.js';
+import { versions } from '../db/schema/index.js';
 
 let ctx: TestContext;
 let app: FastifyInstance;
@@ -985,5 +988,54 @@ describe('Words — Extended', () => {
     });
     const restored = JSON.parse(getRes.body);
     expect(restored.attributeValues.translation).toBe('original meaning');
+  });
+
+  it('34. restores an identifier-keyed version to the attribute that took over a deleted one\'s identifier', async () => {
+    const projRes = await inject(app, adminCookies, {
+      method: 'POST',
+      url: '/api/v1/projects',
+      payload: { name: `Reused identifier ${Date.now()}` },
+    });
+    const reuseProjectId = projRes.json().id;
+    const attrRes = await inject(app, adminCookies, {
+      method: 'POST',
+      url: `/api/v1/projects/${reuseProjectId}/attributes`,
+      payload: { name: 'Reused', identifier: 'reused', type: 'string' },
+    });
+    expect(attrRes.statusCode).toBeLessThan(300);
+
+    // Attributes that held the identifier first and were deleted, one on each side of the
+    // live one in id order.
+    const day = 24 * 60 * 60 * 1000;
+    for (const entityId of ['00000000-0000-4000-8000-000000000000', 'ffffffff-ffff-4fff-bfff-ffffffffffff']) {
+      const snapshot = { id: entityId, projectId: reuseProjectId, identifier: 'reused' };
+      await db.insert(versions).values([
+        { entityType: 'attribute', entityId, versionNumber: 1, snapshot, changeType: 'created', createdAt: new Date(Date.now() - 2 * day) },
+        { entityType: 'attribute', entityId, versionNumber: 2, snapshot, changeType: 'deleted', createdAt: new Date(Date.now() - day) },
+      ]);
+    }
+
+    const word = await createWord(app, adminCookies, reuseProjectId, { reused: 'current' });
+    expect(word.attributeValues.reused).toBe('current');
+    const [legacy] = await db.insert(versions).values({
+      entityType: 'word',
+      entityId: word.id,
+      versionNumber: sql`(SELECT max(version_number) + 1 FROM versions WHERE entity_type = 'word' AND entity_id = ${word.id})`,
+      snapshot: { attributeValues: { reused: 'legacy' } },
+      changeType: 'updated',
+    }).returning({ id: versions.id });
+
+    const restoreRes = await inject(app, adminCookies, {
+      method: 'POST',
+      url: `/api/v1/projects/${reuseProjectId}/words/${word.id}/versions/${legacy.id}/restore`,
+    });
+    expect(restoreRes.statusCode).toBe(200);
+    expect(restoreRes.json().droppedValues).toEqual([]);
+
+    const getRes = await inject(app, adminCookies, {
+      method: 'GET',
+      url: `/api/v1/projects/${reuseProjectId}/words/${word.id}`,
+    });
+    expect(getRes.json().attributeValues.reused).toBe('legacy');
   });
 });
