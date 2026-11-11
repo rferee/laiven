@@ -427,7 +427,8 @@ function VariableForm({
 
   return (
     <form onSubmit={form.onSubmit(onSubmit)}>
-      <fieldset disabled={readOnly} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+      {/* A save that lands closes or resets the form, so what's typed meanwhile would be lost. */}
+      <fieldset disabled={readOnly || isPending} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         <Stack gap="sm">
           <TextInput
             label="Name"

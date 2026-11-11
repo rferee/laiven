@@ -548,6 +548,8 @@ function DerivativeRow({
 
   const isUserModified = derivativeValue?.isUserModified ?? false;
   const suggestedValue = derivativeValue?.suggestedValue;
+  // Either one closes the editor when it lands, which would drop anything typed meanwhile.
+  const saving = setValueMutation.isPending || resetMutation.isPending;
 
   return (
     <Paper p="sm" withBorder radius="sm">
@@ -605,6 +607,7 @@ function DerivativeRow({
             <TextInput
               value={editValue}
               onChange={(e) => setEditValue(e.currentTarget.value)}
+              disabled={saving}
               size="sm"
               style={{ flex: 1 }}
               placeholder="Enter derivative value..."
