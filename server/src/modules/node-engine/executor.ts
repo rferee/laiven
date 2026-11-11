@@ -24,6 +24,7 @@ import {
   MAX_TRACE_TOTAL_LENGTH,
   REGEX_TIMEOUT_MS,
 } from './limits.js';
+import { toWellFormed } from '../../utils/unicode.js';
 
 function readEdgeValue(edge: GraphEdge, source: NodeState): unknown {
   const { outputs } = source;
@@ -299,5 +300,5 @@ export function executeBuilder(graph: NodeGraph, context: ExecutionContext): Bui
     return notEvaluated('terminal_mismatch', 'A builder graph must end in a Return (Builder) node');
   }
 
-  return { status: 'ok', value: String(result.terminal.output), failedNodes: [], trace: result.trace };
+  return { status: 'ok', value: toWellFormed(String(result.terminal.output)), failedNodes: [], trace: result.trace };
 }

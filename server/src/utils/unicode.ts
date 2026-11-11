@@ -12,6 +12,18 @@ export const MAX_COMBINING_RUN = 256;
 // /\p{M}{257,}/ would rescan each run from every starting point.
 const COMBINING_RUN = /\p{M}+/gu;
 
+// In Unicode mode a paired surrogate is one astral character, so this matches only halves.
+const LONE_SURROGATE = /\p{Cs}/gu;
+
+/**
+ * Text with every unpaired surrogate replaced by U+FFFD. A regex without the u flag can
+ * split an astral character, and PostgreSQL refuses such text in jsonb, while a text
+ * column silently stores U+FFFD in its place. This makes values match what is stored.
+ */
+export function toWellFormed(text: string): string {
+  return text.replace(LONE_SURROGATE, '�');
+}
+
 /** NFC, the form text is stored and compared in. Throws on text it would stall on. */
 export function toNfc(text: string): string {
   if (text.length > MAX_COMBINING_RUN) {
@@ -21,5 +33,5 @@ export function toNfc(text: string): string {
       }
     }
   }
-  return text.normalize('NFC');
+  return toWellFormed(text).normalize('NFC');
 }

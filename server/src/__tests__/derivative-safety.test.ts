@@ -232,3 +232,25 @@ describe('a user-modified derivative', () => {
     expect((await derivativeOf(wordId)).value).toBe('reset-one');
   });
 });
+
+describe('a builder that splits an astral character', () => {
+  it('still regenerates the project, with U+FFFD for each half', async () => {
+    await setBuilder(suffixBuilder('-one'));
+    const wordId = await createWord('\u{F0000}a');
+    const versions = await versionCount(wordId);
+
+    // \' is valid only without Unicode mode, where an empty match steps one code unit.
+    const regeneration = await setBuilder({
+      nodes: [
+        node('in', 'attribute_input', { attributeIdentifier: 'word' }),
+        node('split', 'replace_pattern', { pattern: "\\'*", replaceWith: '-', flags: 'g' }),
+        node('ret', 'return_builder'),
+      ],
+      edges: [edge('in', 'split', 'input'), edge('split', 'ret', 'value')],
+    });
+
+    expect(regeneration.lastError).toBeNull();
+    expect((await derivativeOf(wordId)).value).toBe('-�-�-a-');
+    expect(await versionCount(wordId)).toBe(versions + 1);
+  });
+});

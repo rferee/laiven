@@ -283,6 +283,21 @@ describe('replace_pattern edge cases', () => {
     expect(result.value).toBeNull();
     expect(result.error).toContain('Invalid regular expression');
   });
+
+  it('never returns half of an astral character, which PostgreSQL refuses in jsonb', () => {
+    // \' is valid only without Unicode mode, where an empty match steps one code unit.
+    const graph = buildReplaceGraph("\\'*", '-', '\u{F0000}a', 'g');
+    const result = executeBuilder(graph, emptyCtx());
+    expect(result.status).toBe('ok');
+    expect(result.value).not.toMatch(/\p{Cs}/u);
+    expect(result.value).toBe('-�-�-a-');
+  });
+
+  it('keeps astral characters that are whole', () => {
+    const graph = buildReplaceGraph('a', 'o', '\u{F0000}a\u{1F600}');
+    const result = executeBuilder(graph, emptyCtx());
+    expect(result.value).toBe('\u{F0000}o\u{1F600}');
+  });
 });
 
 describe('concatenate edge cases', () => {
