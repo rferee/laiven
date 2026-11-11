@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 import type { RegenerationStatus } from '@/api/words';
 import type { NodeGraph, TraceStep } from '@/node-editor/types';
 import { getApiErrorStatus } from '@/utils/errors';
@@ -83,14 +84,14 @@ export interface RuleTestResult {
 
 export async function getRules(projectId: string) {
   const { data } = await apiClient.get<{ items: Rule[] }>(
-    `/projects/${projectId}/rules`,
+    `/projects/${seg(projectId)}/rules`,
   );
   return data;
 }
 
 export async function createRule(projectId: string, payload: CreateRuleData) {
   const { data } = await apiClient.post<Rule>(
-    `/projects/${projectId}/rules`,
+    `/projects/${seg(projectId)}/rules`,
     payload,
   );
   return data;
@@ -98,14 +99,14 @@ export async function createRule(projectId: string, payload: CreateRuleData) {
 
 export async function getRule(projectId: string, id: string) {
   const { data } = await apiClient.get<Rule>(
-    `/projects/${projectId}/rules/${id}`,
+    `/projects/${seg(projectId)}/rules/${seg(id)}`,
   );
   return data;
 }
 
 export async function updateRule(projectId: string, id: string, payload: UpdateRuleData) {
   const { data } = await apiClient.put<Rule>(
-    `/projects/${projectId}/rules/${id}`,
+    `/projects/${seg(projectId)}/rules/${seg(id)}`,
     payload,
   );
   return data;
@@ -113,7 +114,7 @@ export async function updateRule(projectId: string, id: string, payload: UpdateR
 
 export async function deleteRule(projectId: string, id: string) {
   const { data } = await apiClient.delete<{ success: true; regeneration?: RegenerationStatus }>(
-    `/projects/${projectId}/rules/${id}`,
+    `/projects/${seg(projectId)}/rules/${seg(id)}`,
   );
   return data;
 }
@@ -166,7 +167,7 @@ export async function createAndLinkRule(
 
 export async function testRule(projectId: string, id: string, input: RuleTestInput) {
   const { data } = await apiClient.post<RuleTestResult>(
-    `/projects/${projectId}/rules/${id}/test`,
+    `/projects/${seg(projectId)}/rules/${seg(id)}/test`,
     input,
   );
   return data;

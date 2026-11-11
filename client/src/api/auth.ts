@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 import { getApiErrorStatus } from '@/utils/errors';
 
 export interface User {
@@ -99,7 +100,7 @@ export async function createApiKey(keyData: CreateApiKeyData): Promise<ApiKeyCre
 }
 
 export async function deleteApiKey(id: string): Promise<void> {
-  await apiClient.delete(`/auth/api-keys/${id}`);
+  await apiClient.delete(`/auth/api-keys/${seg(id)}`);
 }
 
 export async function updateProfile(data: {

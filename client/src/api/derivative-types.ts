@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 import type { RegenerationStatus } from '@/api/words';
 
 export interface DerivativeTypeDependency {
@@ -56,7 +57,7 @@ export interface UpdateDerivativeTypeData {
 
 export async function getDerivativeTypes(projectId: string) {
   const { data } = await apiClient.get<{ items: DerivativeType[] }>(
-    `/projects/${projectId}/derivative-types`,
+    `/projects/${seg(projectId)}/derivative-types`,
   );
   return data;
 }
@@ -66,7 +67,7 @@ export async function createDerivativeType(
   payload: CreateDerivativeTypeData,
 ) {
   const { data } = await apiClient.post<DerivativeType>(
-    `/projects/${projectId}/derivative-types`,
+    `/projects/${seg(projectId)}/derivative-types`,
     payload,
   );
   return data;
@@ -78,7 +79,7 @@ export async function updateDerivativeType(
   payload: UpdateDerivativeTypeData,
 ) {
   const { data } = await apiClient.put<DerivativeType>(
-    `/projects/${projectId}/derivative-types/${id}`,
+    `/projects/${seg(projectId)}/derivative-types/${seg(id)}`,
     payload,
   );
   return data;
@@ -86,7 +87,7 @@ export async function updateDerivativeType(
 
 export async function deleteDerivativeType(projectId: string, id: string) {
   const { data } = await apiClient.delete<{ success: true; regeneration?: RegenerationStatus }>(
-    `/projects/${projectId}/derivative-types/${id}`,
+    `/projects/${seg(projectId)}/derivative-types/${seg(id)}`,
   );
   return data;
 }
@@ -99,7 +100,7 @@ export async function linkApplicabilityRule(
   payload: { ruleId: string; required?: boolean; displayOrder?: number },
 ) {
   const { data } = await apiClient.post<ApplicabilityRuleLink>(
-    `/projects/${projectId}/derivative-types/${dtId}/applicability-rules`,
+    `/projects/${seg(projectId)}/derivative-types/${seg(dtId)}/applicability-rules`,
     payload,
   );
   return data;
@@ -112,7 +113,7 @@ export async function updateApplicabilityRuleLink(
   payload: { required?: boolean; displayOrder?: number },
 ) {
   const { data } = await apiClient.patch<ApplicabilityRuleLink>(
-    `/projects/${projectId}/derivative-types/${dtId}/applicability-rules/${linkId}`,
+    `/projects/${seg(projectId)}/derivative-types/${seg(dtId)}/applicability-rules/${seg(linkId)}`,
     payload,
   );
   return data;
@@ -124,7 +125,7 @@ export async function unlinkApplicabilityRule(
   linkId: string,
 ) {
   const { data } = await apiClient.delete<{ success: true; regeneration?: RegenerationStatus }>(
-    `/projects/${projectId}/derivative-types/${dtId}/applicability-rules/${linkId}`,
+    `/projects/${seg(projectId)}/derivative-types/${seg(dtId)}/applicability-rules/${seg(linkId)}`,
   );
   return data;
 }
@@ -135,7 +136,7 @@ export async function reorderApplicabilityRules(
   linkIds: string[],
 ) {
   const { data } = await apiClient.put<{ success: true }>(
-    `/projects/${projectId}/derivative-types/${dtId}/applicability-rules/order`,
+    `/projects/${seg(projectId)}/derivative-types/${seg(dtId)}/applicability-rules/order`,
     { linkIds },
   );
   return data;

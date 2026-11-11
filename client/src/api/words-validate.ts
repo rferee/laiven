@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 
 export interface WordValidateRequest {
   attributeValues: Record<string, unknown>;
@@ -44,7 +45,7 @@ export async function validateWordLive(
   signal?: AbortSignal,
 ): Promise<WordValidationResponse> {
   const { data } = await apiClient.post<WordValidationResponse>(
-    `/projects/${projectId}/words/validate`,
+    `/projects/${seg(projectId)}/words/validate`,
     body,
     { signal },
   );

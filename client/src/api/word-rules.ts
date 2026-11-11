@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 
 export interface WordRuleLink {
   id: string;
@@ -24,7 +25,7 @@ export interface UpdateWordRuleLinkData {
 
 export async function getWordRules(projectId: string) {
   const { data } = await apiClient.get<{ items: WordRuleLink[] }>(
-    `/projects/${projectId}/word-rules`,
+    `/projects/${seg(projectId)}/word-rules`,
   );
   return data;
 }
@@ -34,7 +35,7 @@ export async function createWordRule(
   payload: CreateWordRuleLinkData,
 ) {
   const { data } = await apiClient.post<WordRuleLink>(
-    `/projects/${projectId}/word-rules`,
+    `/projects/${seg(projectId)}/word-rules`,
     payload,
   );
   return data;
@@ -46,19 +47,19 @@ export async function updateWordRule(
   payload: UpdateWordRuleLinkData,
 ) {
   const { data } = await apiClient.patch<WordRuleLink>(
-    `/projects/${projectId}/word-rules/${linkId}`,
+    `/projects/${seg(projectId)}/word-rules/${seg(linkId)}`,
     payload,
   );
   return data;
 }
 
 export async function deleteWordRule(projectId: string, linkId: string) {
-  await apiClient.delete(`/projects/${projectId}/word-rules/${linkId}`);
+  await apiClient.delete(`/projects/${seg(projectId)}/word-rules/${seg(linkId)}`);
 }
 
 export async function reorderWordRules(projectId: string, linkIds: string[]) {
   const { data } = await apiClient.put<{ success: true }>(
-    `/projects/${projectId}/word-rules/order`,
+    `/projects/${seg(projectId)}/word-rules/order`,
     { linkIds },
   );
   return data;

@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 import type { WordValidationError } from '@/api/words-validate';
 
 export interface DerivativeValue {
@@ -157,7 +158,7 @@ export function invalidateWordLists(queryClient: QueryClient, projectId: string)
 
 export async function getWords(projectId: string, params?: WordListParams, signal?: AbortSignal) {
   const { data } = await apiClient.get<WordListResponse>(
-    `/projects/${projectId}/words`,
+    `/projects/${seg(projectId)}/words`,
     { params, signal },
   );
   return data;
@@ -165,7 +166,7 @@ export async function getWords(projectId: string, params?: WordListParams, signa
 
 export async function createWord(projectId: string, payload: CreateWordData) {
   const { data } = await apiClient.post<SavedWord>(
-    `/projects/${projectId}/words`,
+    `/projects/${seg(projectId)}/words`,
     payload,
   );
   return data;
@@ -173,21 +174,21 @@ export async function createWord(projectId: string, payload: CreateWordData) {
 
 export async function getWord(projectId: string, id: string) {
   const { data } = await apiClient.get<Word>(
-    `/projects/${projectId}/words/${id}`,
+    `/projects/${seg(projectId)}/words/${seg(id)}`,
   );
   return data;
 }
 
 export async function updateWord(projectId: string, id: string, payload: UpdateWordData) {
   const { data } = await apiClient.put<SavedWord>(
-    `/projects/${projectId}/words/${id}`,
+    `/projects/${seg(projectId)}/words/${seg(id)}`,
     payload,
   );
   return data;
 }
 
 export async function deleteWord(projectId: string, id: string) {
-  await apiClient.delete(`/projects/${projectId}/words/${id}`);
+  await apiClient.delete(`/projects/${seg(projectId)}/words/${seg(id)}`);
 }
 
 export async function getWordVersions(
@@ -196,7 +197,7 @@ export async function getWordVersions(
   params?: { cursor?: string; limit?: number },
 ) {
   const { data } = await apiClient.get<{ items: WordVersionSummary[]; nextCursor: string | null }>(
-    `/projects/${projectId}/words/${id}/versions`,
+    `/projects/${seg(projectId)}/words/${seg(id)}/versions`,
     { params: { limit: 100, ...params } },
   );
   return data;
@@ -208,7 +209,7 @@ export async function getWordVersion(
   versionId: string,
 ) {
   const { data } = await apiClient.get<WordVersion>(
-    `/projects/${projectId}/words/${wordId}/versions/${versionId}`,
+    `/projects/${seg(projectId)}/words/${seg(wordId)}/versions/${seg(versionId)}`,
   );
   return data;
 }
@@ -219,7 +220,7 @@ export async function restoreWordVersion(
   versionId: string,
 ) {
   const { data } = await apiClient.post<WordRestoreResult>(
-    `/projects/${projectId}/words/${wordId}/versions/${versionId}/restore`,
+    `/projects/${seg(projectId)}/words/${seg(wordId)}/versions/${seg(versionId)}/restore`,
   );
   return data;
 }
@@ -238,7 +239,7 @@ export async function setDerivativeValue(
     applicable: boolean;
     derivativeIssues: DerivativeIssue[];
   }>(
-    `/projects/${projectId}/words/${wordId}/derivatives/${derivativeTypeId}`,
+    `/projects/${seg(projectId)}/words/${seg(wordId)}/derivatives/${seg(derivativeTypeId)}`,
     { value },
   );
   return data;
@@ -255,14 +256,14 @@ export async function resetDerivative(
     userModified: boolean;
     derivativeIssues: DerivativeIssue[];
   }>(
-    `/projects/${projectId}/words/${wordId}/derivatives/${derivativeTypeId}/override`,
+    `/projects/${seg(projectId)}/words/${seg(wordId)}/derivatives/${seg(derivativeTypeId)}/override`,
   );
   return data;
 }
 
 export async function searchWords(projectId: string, query: SearchQuery, signal?: AbortSignal) {
   const { data } = await apiClient.post<WordListResponse>(
-    `/projects/${projectId}/words/search`,
+    `/projects/${seg(projectId)}/words/search`,
     query,
     { signal },
   );
@@ -271,7 +272,7 @@ export async function searchWords(projectId: string, query: SearchQuery, signal?
 
 export async function getRegenerationStatus(projectId: string) {
   const { data } = await apiClient.get<RegenerationStatus>(
-    `/projects/${projectId}/words/regeneration-status`,
+    `/projects/${seg(projectId)}/words/regeneration-status`,
   );
   return data;
 }

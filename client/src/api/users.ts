@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 
 export interface UserRecord {
   id: string;
@@ -42,10 +43,10 @@ export async function createUser(userData: CreateUserData): Promise<UserRecord> 
 }
 
 export async function updateUser(id: string, userData: UpdateUserData): Promise<UserRecord> {
-  const { data } = await apiClient.patch(`/users/${id}`, userData);
+  const { data } = await apiClient.patch(`/users/${seg(id)}`, userData);
   return data;
 }
 
 export async function deleteUser(id: string): Promise<void> {
-  await apiClient.delete(`/users/${id}`);
+  await apiClient.delete(`/users/${seg(id)}`);
 }

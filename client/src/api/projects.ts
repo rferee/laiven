@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 
 export interface Project {
   id: string;
@@ -48,7 +49,7 @@ export async function getProjects(): Promise<{ items: Project[] }> {
 }
 
 export async function getProject(id: string): Promise<Project> {
-  const { data } = await apiClient.get(`/projects/${id}`);
+  const { data } = await apiClient.get(`/projects/${seg(id)}`);
   return data;
 }
 
@@ -58,27 +59,27 @@ export async function createProject(projectData: CreateProjectData): Promise<Pro
 }
 
 export async function updateProject(id: string, projectData: UpdateProjectData): Promise<Project> {
-  const { data } = await apiClient.patch(`/projects/${id}`, projectData);
+  const { data } = await apiClient.patch(`/projects/${seg(id)}`, projectData);
   return data;
 }
 
 export async function deleteProject(id: string): Promise<void> {
-  await apiClient.delete(`/projects/${id}`);
+  await apiClient.delete(`/projects/${seg(id)}`);
 }
 
 export async function getProjectMembers(id: string): Promise<{ items: ProjectMember[] }> {
-  const { data } = await apiClient.get(`/projects/${id}/members`);
+  const { data } = await apiClient.get(`/projects/${seg(id)}/members`);
   return data;
 }
 
 // `search` needs at least 2 characters; project admins can't list all users.
 export async function searchMemberCandidates(projectId: string, search: string): Promise<{ items: MemberCandidate[] }> {
-  const { data } = await apiClient.get(`/projects/${projectId}/member-candidates`, { params: { search } });
+  const { data } = await apiClient.get(`/projects/${seg(projectId)}/member-candidates`, { params: { search } });
   return data;
 }
 
 export async function addProjectMember(projectId: string, memberData: AddMemberData): Promise<ProjectMember> {
-  const { data } = await apiClient.post(`/projects/${projectId}/members`, memberData);
+  const { data } = await apiClient.post(`/projects/${seg(projectId)}/members`, memberData);
   return data;
 }
 
@@ -87,10 +88,10 @@ export async function updateMemberRole(
   userId: string,
   role: 'project_admin' | 'editor' | 'viewer',
 ): Promise<ProjectMember> {
-  const { data } = await apiClient.patch(`/projects/${projectId}/members/${userId}`, { role });
+  const { data } = await apiClient.patch(`/projects/${seg(projectId)}/members/${seg(userId)}`, { role });
   return data;
 }
 
 export async function removeMember(projectId: string, userId: string): Promise<void> {
-  await apiClient.delete(`/projects/${projectId}/members/${userId}`);
+  await apiClient.delete(`/projects/${seg(projectId)}/members/${seg(userId)}`);
 }

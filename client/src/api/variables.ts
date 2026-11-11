@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 import type { RegenerationStatus } from '@/api/words';
 
 /** Items are stored as text, so a read always returns a string. */
@@ -43,14 +44,14 @@ export interface UpdateVariableData {
 
 export async function getVariables(projectId: string) {
   const { data } = await apiClient.get<{ items: Variable[] }>(
-    `/projects/${projectId}/variables`,
+    `/projects/${seg(projectId)}/variables`,
   );
   return data;
 }
 
 export async function createVariable(projectId: string, payload: CreateVariableData) {
   const { data } = await apiClient.post<Variable>(
-    `/projects/${projectId}/variables`,
+    `/projects/${seg(projectId)}/variables`,
     payload,
   );
   return data;
@@ -62,13 +63,13 @@ export async function updateVariable(
   payload: UpdateVariableData,
 ) {
   const { data } = await apiClient.put<Variable>(
-    `/projects/${projectId}/variables/${id}`,
+    `/projects/${seg(projectId)}/variables/${seg(id)}`,
     payload,
   );
   return data;
 }
 
 export async function deleteVariable(projectId: string, id: string) {
-  await apiClient.delete(`/projects/${projectId}/variables/${id}`);
+  await apiClient.delete(`/projects/${seg(projectId)}/variables/${seg(id)}`);
 }
 

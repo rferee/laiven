@@ -1,4 +1,5 @@
 import apiClient from '@/api/client';
+import { seg } from '@/api/path';
 import type { GraphWarning } from '@/api/rules';
 import type { RegenerationStatus } from '@/api/words';
 import type { NodeGraph, TraceStep } from '@/node-editor/types';
@@ -48,14 +49,14 @@ export interface BuilderTestResult {
 
 export async function getBuilders(projectId: string) {
   const { data } = await apiClient.get<{ items: Builder[] }>(
-    `/projects/${projectId}/builders`,
+    `/projects/${seg(projectId)}/builders`,
   );
   return data;
 }
 
 export async function createBuilder(projectId: string, payload: CreateBuilderData) {
   const { data } = await apiClient.post<Builder>(
-    `/projects/${projectId}/builders`,
+    `/projects/${seg(projectId)}/builders`,
     payload,
   );
   return data;
@@ -63,7 +64,7 @@ export async function createBuilder(projectId: string, payload: CreateBuilderDat
 
 export async function getBuilder(projectId: string, id: string) {
   const { data } = await apiClient.get<Builder>(
-    `/projects/${projectId}/builders/${id}`,
+    `/projects/${seg(projectId)}/builders/${seg(id)}`,
   );
   return data;
 }
@@ -74,14 +75,14 @@ export async function updateBuilder(
   payload: UpdateBuilderData,
 ) {
   const { data } = await apiClient.put<Builder>(
-    `/projects/${projectId}/builders/${id}`,
+    `/projects/${seg(projectId)}/builders/${seg(id)}`,
     payload,
   );
   return data;
 }
 
 export async function deleteBuilder(projectId: string, id: string) {
-  await apiClient.delete(`/projects/${projectId}/builders/${id}`);
+  await apiClient.delete(`/projects/${seg(projectId)}/builders/${seg(id)}`);
 }
 
 export async function testBuilder(
@@ -90,7 +91,7 @@ export async function testBuilder(
   input: BuilderTestInput,
 ) {
   const { data } = await apiClient.post<BuilderTestResult>(
-    `/projects/${projectId}/builders/${id}/test`,
+    `/projects/${seg(projectId)}/builders/${seg(id)}/test`,
     input,
   );
   return data;
