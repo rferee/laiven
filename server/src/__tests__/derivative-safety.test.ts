@@ -254,3 +254,48 @@ describe('a builder that splits an astral character', () => {
     expect(await versionCount(wordId)).toBe(versions + 1);
   });
 });
+
+describe('a required word rule that reads a derivative', () => {
+  it('refuses an override or a reset that fails it, and keeps what was stored', async () => {
+    await setBuilder(suffixBuilder('-one'));
+    const wordId = await createWord('judged');
+    const rule = await api('POST', '/rules', { name: 'Form is not forbidden', graph: {
+      nodes: [
+        node('form', 'derivative_input', { derivativeIdentifier: 'form' }),
+        node('bad', 'literal_value', { value: 'forbidden' }),
+        node('differs', 'not_equals'),
+        node('ret', 'return_rule', { message: 'The form is forbidden' }),
+      ],
+      edges: [edge('form', 'differs', 'a'), edge('bad', 'differs', 'b'), edge('differs', 'ret', 'pass')],
+    } });
+    const link = await api('POST', '/word-rules', { ruleId: rule.id, required: true });
+    const derivativeUrl = `${base}/words/${wordId}/derivatives/${typeId}`;
+
+    try {
+      const versions = await versionCount(wordId);
+      const refused = await inject(app, adminCookies, { method: 'PATCH', url: derivativeUrl, payload: { value: 'forbidden' } });
+      expect(refused.statusCode).toBe(400);
+      expect(refused.json().code).toBe('VALIDATION_ERROR');
+      expect(refused.json().errors.map((issue: { ruleId?: string }) => issue.ruleId)).toEqual([rule.id]);
+      expect((await derivativeOf(wordId)).value).toBe('judged-one');
+      expect(await versionCount(wordId)).toBe(versions);
+
+      await api('PATCH', `/words/${wordId}/derivatives/${typeId}`, { value: 'allowed' });
+      expect((await derivativeOf(wordId)).value).toBe('allowed');
+      expect(await versionCount(wordId)).toBe(versions + 1);
+
+      // The automatic value now fails the rule, so going back to it is refused.
+      await setBuilder({ nodes: [node('lit', 'literal_value', { value: 'forbidden' }), node('ret', 'return_builder')], edges: [edge('lit', 'ret', 'value')] });
+      const beforeReset = await versionCount(wordId);
+      const reset = await inject(app, adminCookies, { method: 'DELETE', url: `${derivativeUrl}/override` });
+      expect(reset.statusCode).toBe(400);
+      expect(reset.json().code).toBe('VALIDATION_ERROR');
+      const kept = await derivativeOf(wordId);
+      expect(kept.value).toBe('allowed');
+      expect(kept.isUserModified).toBe(true);
+      expect(await versionCount(wordId)).toBe(beforeReset);
+    } finally {
+      await api('DELETE', `/word-rules/${link.id}`);
+    }
+  });
+});

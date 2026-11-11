@@ -64,11 +64,17 @@ const derivativeBody = z.object({
   }),
 });
 
-/** Thrown to roll back a restore that today's rules refuse. */
-class RestoreRefused extends Error {
+/** Thrown to roll back a change that today's rules refuse. */
+class ValidationRefused extends Error {
   constructor(readonly validation: ValidationResult) {
-    super('Restore refused');
+    super('Validation refused');
   }
+}
+
+/** For `.catch` on a transaction that throws ValidationRefused. */
+function refusal(err: unknown): { refused: ValidationResult } {
+  if (err instanceof ValidationRefused) return { refused: err.validation };
+  throw err;
 }
 
 function sendValidationFailure(reply: FastifyReply, validation: ValidationResult, status = 400) {
@@ -396,11 +402,11 @@ export async function wordRoutes(app: FastifyInstance) {
   app.patch(`${projectPrefix}/words/:id/derivatives/:derivativeTypeId`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('editor')],
-  }, async (request) => {
+  }, async (request, reply) => {
     const { projectId, id, derivativeTypeId } = derivativeParams.parse(request.params);
     const value = normalizeText(derivativeBody.parse(request.body).value);
 
-    return wordTransaction(projectId, async (tx) => {
+    const outcome = await wordTransaction(projectId, async (tx) => {
       await lockProjectWord(tx, projectId, id);
       await loadProjectEntity(derivativeTypes, projectId, derivativeTypeId, 'Derivative type', { executor: tx });
 
@@ -424,17 +430,20 @@ export async function wordRoutes(app: FastifyInstance) {
         applicable: row?.applicable ?? true,
         derivativeIssues: generated.issues,
       };
-    });
+    }).catch(refusal);
+
+    if ('refused' in outcome) return sendValidationFailure(reply, outcome.refused);
+    return outcome;
   });
 
   // Reset derivative to auto. Dependent derivatives follow in the same transaction.
   app.delete(`${projectPrefix}/words/:id/derivatives/:derivativeTypeId/override`, {
     schema: { tags: ['Words'] },
     preHandler: [await requireProjectAccess('editor')],
-  }, async (request) => {
+  }, async (request, reply) => {
     const { projectId, id, derivativeTypeId } = derivativeParams.parse(request.params);
 
-    return wordTransaction(projectId, async (tx) => {
+    const outcome = await wordTransaction(projectId, async (tx) => {
       await lockProjectWord(tx, projectId, id);
       await loadProjectEntity(derivativeTypes, projectId, derivativeTypeId, 'Derivative type', { executor: tx });
 
@@ -456,7 +465,10 @@ export async function wordRoutes(app: FastifyInstance) {
         userModified: false,
         derivativeIssues: generated.issues,
       };
-    });
+    }).catch(refusal);
+
+    if ('refused' in outcome) return sendValidationFailure(reply, outcome.refused);
+    return outcome;
   });
 
   // Version history. Readable for a deleted word, unlike the word itself.
@@ -538,7 +550,7 @@ export async function wordRoutes(app: FastifyInstance) {
       // Today's rules apply to old values just as they do to a save.
       await lockUniqueValues(tx, attrs, normalizeAttributeValues(attrs, restored).values);
       const validation = await runWordValidation(projectId, restored, { excludeWordId: id, executor: tx, attrs });
-      if (!validation.valid) throw new RestoreRefused(validation);
+      if (!validation.valid) throw new ValidationRefused(validation);
 
       await saveAttributeValues(tx, id, attrs, validation.values);
 
@@ -547,10 +559,7 @@ export async function wordRoutes(app: FastifyInstance) {
       await recordWordVersion(tx, projectId, id, request.userId!, 'updated');
 
       return { validation, dropped, restoredTo: version.versionNumber, derivativeIssues: generated.issues };
-    }).catch((err) => {
-      if (err instanceof RestoreRefused) return { refused: err.validation };
-      throw err;
-    });
+    }).catch(refusal);
 
     if ('refused' in outcome) return sendValidationFailure(reply, outcome.refused, 409);
     return {
@@ -574,9 +583,16 @@ async function touchWord(tx: Transaction, id: string, { attributesChanged }: { a
   return word;
 }
 
-/** Recomputes a locked word's derivatives from its stored attribute values. */
+/**
+ * Recomputes a locked word's derivatives from its stored attribute values. Rules can
+ * read derivatives, so the word's rules then judge the result as they judge a save:
+ * a refusal throws ValidationRefused, which rolls the change back.
+ */
 async function regenerateWordInPlace(tx: Transaction, projectId: string, id: string) {
   const attrs = await loadProjectAttributes(projectId, tx);
   const values = (await loadWordValues(tx, projectId, attrs, [id])).get(id)!;
-  return generateDerivatives(tx, projectId, id, values.byIdentifier);
+  const generated = await generateDerivatives(tx, projectId, id, values.byIdentifier);
+  const validation = await runWordValidation(projectId, values.byIdentifier, { excludeWordId: id, executor: tx, attrs });
+  if (!validation.valid) throw new ValidationRefused(validation);
+  return generated;
 }
