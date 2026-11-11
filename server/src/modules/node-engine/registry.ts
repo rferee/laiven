@@ -1,4 +1,4 @@
-import type { NodeDefinition, NodeDefinitionPublic, NodeExecutor } from './types.js';
+import type { NodeDefinition, NodeDefinitionPublic } from './types.js';
 import inputNodes from './nodes/input-nodes.js';
 import conditionNodes from './nodes/condition-nodes.js';
 import transformNodes from './nodes/transform-nodes.js';
@@ -21,10 +21,6 @@ for (const def of allDefinitions) {
     throw new Error(`Duplicate node type: ${def.type}`);
   }
   registry.set(def.type, def);
-}
-
-export function getNodeExecutor(type: string): NodeExecutor | undefined {
-  return registry.get(type)?.execute;
 }
 
 export function getNodeDefinition(type: string): NodeDefinition | undefined {

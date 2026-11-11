@@ -40,17 +40,16 @@ async function insertNextVersion(
   return version;
 }
 
-/** Records a version. Pass `tx` to make it part of the write it describes. */
+/** Records a version, as part of the write it describes. */
 export async function createVersion(
   entityType: EntityType,
   entityId: string,
   userId: string | null,
   snapshot: Record<string, unknown>,
   changeType: ChangeType,
-  tx?: Transaction,
+  tx: Transaction,
 ) {
-  if (tx) return insertNextVersion(tx, entityType, entityId, userId, snapshot, changeType);
-  return db.transaction((own) => insertNextVersion(own, entityType, entityId, userId, snapshot, changeType));
+  return insertNextVersion(tx, entityType, entityId, userId, snapshot, changeType);
 }
 
 /**

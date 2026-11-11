@@ -18,7 +18,7 @@ import { characterCount, isUuid } from '../../utils/validation.js';
 import { lockProjectConfig } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
 
-export { regenerateProjectDerivatives, requestRegeneration, waitForRegeneration, getRegenerationStatus } from './regeneration.js';
+export { requestRegeneration, waitForRegeneration, getRegenerationStatus } from './regeneration.js';
 export type { RegenerationStatus } from './regeneration.js';
 
 export type Attribute = typeof attributes.$inferSelect;

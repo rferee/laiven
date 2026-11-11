@@ -305,27 +305,6 @@ export async function getRegenerationStatus(projectId: string): Promise<Regenera
 }
 
 /**
- * Regenerates derivatives of every live word in a project. Call it after committing a
- * config change. User-modified derivatives are preserved, and a graph that can't be
- * evaluated leaves the values that depend on it untouched.
- *
- * One run per project at a time: a request during a run makes the run start over with
- * the new config, so bursts of saves coalesce. Progress is stored after every batch, so
- * a run interrupted by a restart continues from there. Waits up to `waitMs` for the run
- * and returns the status either way; the run carries on in this process if the wait
- * ends first, so a slow cascade never holds a request past the proxy's timeout. Never
- * throws for a failed run: read `status` and `lastError`.
- */
-export async function regenerateProjectDerivatives(
-  projectId: string,
-  userId: string | null,
-  options: { waitMs?: number } = {},
-): Promise<RegenerationStatus> {
-  await requestRegeneration(db, projectId, userId);
-  return waitForRegeneration(projectId, options);
-}
-
-/**
  * Records that a project needs regenerating. Call it in the transaction of the change
  * that makes it necessary, as the last write there: the two then commit together, and
  * the sweeper finds the request even if this process stops before starting the run.
@@ -343,7 +322,19 @@ export async function requestRegeneration(executor: DbExecutor, projectId: strin
     });
 }
 
-/** Starts work on what `requestRegeneration` recorded. See `regenerateProjectDerivatives` for the wait. */
+/**
+ * Starts work on what `requestRegeneration` recorded, once its transaction has
+ * committed: derivatives of every live word in the project are regenerated.
+ * User-modified derivatives are preserved, and a graph that can't be evaluated leaves
+ * the values that depend on it untouched.
+ *
+ * One run per project at a time: a request during a run makes the run start over with
+ * the new config, so bursts of saves coalesce. Progress is stored after every batch, so
+ * a run interrupted by a restart continues from there. Waits up to `waitMs` for the run
+ * and returns the status either way; the run carries on in this process if the wait
+ * ends first, so a slow cascade never holds a request past the proxy's timeout. Never
+ * throws for a failed run: read `status` and `lastError`.
+ */
 export async function waitForRegeneration(
   projectId: string,
   { waitMs = DEFAULT_REGENERATION_WAIT_MS }: { waitMs?: number } = {},
