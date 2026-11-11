@@ -7,9 +7,10 @@ import type { NodeGraph } from '../../db/schema/index.js';
 import { ApiError, badRequest } from '../../utils/errors.js';
 import { lockProjectConfig } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
-import { requiredNfcString, uuid } from '../../utils/validation.js';
+import { boundedArray, boundedRecord, requiredNfcString, uuid } from '../../utils/validation.js';
 import { validateGraph } from '../node-engine/index.js';
 import { referenceName } from '../node-engine/coerce.js';
+import { MAX_NODES } from '../node-engine/limits.js';
 import type { ExecutionContext, GraphIssue } from '../node-engine/types.js';
 import { createVersion } from '../versioning/service.js';
 import {
@@ -143,7 +144,7 @@ export function toApiEnum(value: string): string {
 // Ordered lists
 // ──────────────────────────────────────────────
 
-export const reorderBody = z.object({ linkIds: z.array(uuid).max(1000) });
+export const reorderBody = z.object({ linkIds: boundedArray(uuid, 1000) });
 export const displayOrder = z.number().int().min(0).max(2147483647);
 
 /** A reorder must name every current row exactly once, so positions can't collide. */
@@ -398,7 +399,8 @@ export async function renameVariableReferences(
 
 export const graphTestBody = z.object({
   attributeValues: z.record(z.unknown()).default({}),
-  derivativeValues: z.record(z.string().nullable()).optional(),
+  // A graph has at most MAX_NODES nodes, so it can't read more derivatives than that.
+  derivativeValues: boundedRecord(z.string().nullable(), MAX_NODES, `A test can take at most ${MAX_NODES} derivative values`).optional(),
   /** Runs this graph, such as unsaved editor content, instead of the stored one. Nothing is written. */
   graph: z.unknown().optional(),
 });

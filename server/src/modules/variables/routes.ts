@@ -7,7 +7,7 @@ import { requireProjectAccess } from '../../middleware/auth.js';
 import { badRequest, conflict } from '../../utils/errors.js';
 import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
-import { characterCount, projectParams } from '../../utils/validation.js';
+import { boundedArray, characterCount, projectParams } from '../../utils/validation.js';
 import {
   afterConfigChange, assertNotReferenced, configName, configTransaction, recordConfigChange, entityParams, findGraphReferences,
   normalizedEnum, renameVariableReferences, toApiEnum, variableRef,
@@ -25,12 +25,11 @@ const kind = z.enum(['constant', 'array'], { message: 'kind must be constant or 
 // Migration 0004 renames duplicates to as long as this.
 const variableName = configName('Name', 300).refine((value) => value !== '__proto__', 'This name is reserved');
 
-const items = z.array(z.object({
+const items = boundedArray(z.object({
   value: z.union([z.string(), z.number(), z.boolean()], { message: 'An item value must be text, a number or true/false' })
     .transform(String)
     .refine((value) => characterCount(value) <= MAX_ITEM_LENGTH, `An item value must be at most ${MAX_ITEM_LENGTH} characters`),
-}), { message: 'items must be a list' })
-  .max(MAX_ITEMS, `A variable can hold at most ${MAX_ITEMS} items`);
+}), MAX_ITEMS, `A variable can hold at most ${MAX_ITEMS} items`, { message: 'items must be a list' });
 
 const createBody = z.object({
   name: variableName,

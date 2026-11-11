@@ -8,7 +8,7 @@ import { requireProjectAccess } from '../../middleware/auth.js';
 import { ApiError, badRequest, conflict } from '../../utils/errors.js';
 import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { Transaction } from '../../utils/project-scope.js';
-import { projectParams, requiredNfcString, uuid } from '../../utils/validation.js';
+import { boundedArray, projectParams, requiredNfcString, uuid } from '../../utils/validation.js';
 import {
   assertNotReferenced, assertSameIds, attributeRef, configName, configTransaction, displayOrder, entityParams,
   findGraphReferences, isReservedIdentifier, nextDisplayOrder, normalizedEnum, slugify, toApiEnum,
@@ -28,8 +28,7 @@ const attributeType = normalizedEnum(
 );
 const uniqueMode = normalizedEnum(['off', 'case_sensitive', 'case_insensitive'] as const, 'unique mode');
 const description = z.string({ invalid_type_error: 'Description must be a string' }).max(100_000, 'Description is too long');
-const options = z.array(requiredNfcString('Option', MAX_ONE_OF_LENGTH))
-  .max(1000, 'An attribute can have at most 1000 options')
+const options = boundedArray(requiredNfcString('Option', MAX_ONE_OF_LENGTH), 1000, 'An attribute can have at most 1000 options')
   .transform((values) => [...new Set(values)]);
 
 const createBody = z.object({
@@ -51,7 +50,7 @@ const updateBody = z.object({
 });
 
 const orderBody = z.object({ displayOrder });
-const bulkOrderBody = z.object({ attributeIds: z.array(uuid).max(1000) });
+const bulkOrderBody = z.object({ attributeIds: boundedArray(uuid, 1000) });
 
 const toApi = (attr: Attribute) => ({ ...attr, type: toApiEnum(attr.type) });
 

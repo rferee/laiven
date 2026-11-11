@@ -13,7 +13,7 @@ import { requireProjectAccess } from '../../middleware/auth.js';
 import { badRequest, conflict, notFound } from '../../utils/errors.js';
 import { loadProjectEntity } from '../../utils/project-scope.js';
 import type { DbExecutor, Transaction } from '../../utils/project-scope.js';
-import { projectParams, uuid } from '../../utils/validation.js';
+import { boundedArray, projectParams, uuid } from '../../utils/validation.js';
 import {
   afterConfigChange, assertNotReferenced, assertSameIds, configName, configTransaction, derivativeRef,
   displayOrder, entityParams, findGraphReferences, machineIdentifier, nextDisplayOrder, reorderBody,
@@ -25,8 +25,7 @@ const linkParams = z.object({ projectId: uuid, id: uuid, linkId: uuid });
 
 // The form sends an empty string for "no builder".
 const builderId = z.preprocess((value) => (value === '' ? null : value), uuid.nullable().optional());
-const dependencies = z.array(uuid, { message: 'dependencies must be a list' })
-  .max(1000)
+const dependencies = boundedArray(uuid, 1000, undefined, { message: 'dependencies must be a list' })
   .transform((ids) => [...new Set(ids)]);
 
 const createBody = z.object({

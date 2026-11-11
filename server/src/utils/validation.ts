@@ -60,6 +60,38 @@ export function requiredNfcString(label: string, maxLength = 255) {
     .refine((value) => characterCount(value) <= maxLength, `${label} must be at most ${maxLength} characters`);
 }
 
+/**
+ * `z.array(element, params).max(max, message)`, except that an array that is too long is
+ * refused before any element is checked. zod checks every element of it anyway and reports
+ * each one, which costs hundreds of thousands of issues for a request body of a megabyte.
+ * Anything that isn't an array goes on to the array schema, so its messages stay the same.
+ */
+export function boundedArray<T extends z.ZodTypeAny>(
+  element: T,
+  max: number,
+  message?: string,
+  params?: z.RawCreateParams,
+) {
+  return z.unknown()
+    .superRefine((value, ctx) => {
+      if (Array.isArray(value) && value.length > max) {
+        ctx.addIssue({ code: z.ZodIssueCode.too_big, type: 'array', maximum: max, inclusive: true, exact: false, message });
+      }
+    })
+    .pipe(z.array(element, params).max(max, message));
+}
+
+/** `z.record(value)` with at most `maxKeys` keys, counted before any value is checked. */
+export function boundedRecord<T extends z.ZodTypeAny>(value: T, maxKeys: number, message: string) {
+  return z.unknown()
+    .superRefine((input, ctx) => {
+      if (typeof input === 'object' && input !== null && !Array.isArray(input) && Object.keys(input).length > maxKeys) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+      }
+    })
+    .pipe(z.record(value));
+}
+
 /** `?limit=` for list routes: a positive integer; values above `max` are clamped. */
 export function limitQuery(fallback: number, max: number) {
   return z.string()

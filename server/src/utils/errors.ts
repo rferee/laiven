@@ -76,6 +76,9 @@ function describePgError(code: string, error: any): { status: number; body: ApiE
   return null;
 }
 
+/** A body of a megabyte can fail validation hundreds of thousands of times. */
+const MAX_REPORTED_ISSUES = 50;
+
 function describeError(error: FastifyError | Error): { status: number; body: ApiErrorBody } {
   if (error instanceof ApiError) {
     return {
@@ -89,7 +92,7 @@ function describeError(error: FastifyError | Error): { status: number; body: Api
       body: {
         error: error.issues[0]?.message ?? 'Invalid request',
         code: 'VALIDATION_ERROR',
-        details: error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })),
+        details: error.issues.slice(0, MAX_REPORTED_ISSUES).map((issue) => ({ path: issue.path.join('.'), message: issue.message })),
       },
     };
   }

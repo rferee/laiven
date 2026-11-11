@@ -8,7 +8,7 @@ vi.mock('@fastify/rate-limit', () => ({
 
 import {
   setupTestApp, teardownTestApp, inject, injectNoAuth,
-  createUserAndLogin, addProjectMember, createWord,
+  createUserAndLogin, addProjectMember, createWord, getRuleId,
   type TestContext,
 } from './helpers.js';
 import { db } from '../db/connection.js';
@@ -381,6 +381,54 @@ describe('Cross-Cutting Concerns', () => {
         payload: { name: uniqueName('notype') },
       });
       expect(res.statusCode).toBe(400);
+    });
+
+    // zod checks every entry of a list that is already too long, and each one would be
+    // reported: a megabyte of body would be hundreds of thousands of them.
+    it('refuses an oversized list or map before checking its entries', async () => {
+      const ruleId = await getRuleId(app, adminCookies, projectId, 'Word must contain a vowel');
+      const cases: Array<[string, string, string, Record<string, unknown>, string]> = [
+        ['PUT', '/word-rules/order', 'linkIds', { linkIds: Array(5000).fill(0) }, 'linkIds: Array must contain at most 1000 element(s)'],
+        ['PUT', '/attributes/order', 'attributeIds', { attributeIds: Array(5000).fill(0) }, 'attributeIds: Array must contain at most 1000 element(s)'],
+        ['POST', '/attributes', 'options', { name: uniqueName('opts'), type: 'one_of', options: Array(5000).fill(0) }, 'An attribute can have at most 1000 options'],
+        ['POST', '/derivative-types', 'dependencies', { name: uniqueName('deps'), identifier: uniqueName('deps'), dependencies: Array(5000).fill(0) }, 'dependencies: Array must contain at most 1000 element(s)'],
+        ['POST', '/variables', 'items', { name: uniqueName('items'), items: Array(10_001).fill({ value: null }) }, 'A variable can hold at most 10000 items'],
+        ['POST', `/rules/${ruleId}/test`, 'derivativeValues', { derivativeValues: Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`d${i}`, 0])) }, 'A test can take at most 1000 derivative values'],
+      ];
+      for (const [method, path, field, payload, message] of cases) {
+        const res = await inject(app, adminCookies, {
+          method: method as 'PUT' | 'POST',
+          url: `/api/v1/projects/${projectId}${path}`,
+          payload,
+        });
+        expect(res.statusCode, path).toBe(400);
+        expect(res.json(), path).toMatchObject({ error: message, code: 'VALIDATION_ERROR', details: [{ path: field, message }] });
+        expect(res.json().details, path).toHaveLength(1);
+      }
+    });
+
+    it('keeps the messages for a list that is not a list', async () => {
+      const res = await inject(app, adminCookies, {
+        method: 'POST',
+        url: `/api/v1/projects/${projectId}/derivative-types`,
+        payload: { name: uniqueName('deps'), identifier: uniqueName('deps'), dependencies: 'none' },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe('dependencies must be a list');
+    });
+
+    it('reports the first 50 problems of a request', async () => {
+      const res = await inject(app, adminCookies, {
+        method: 'PUT',
+        url: `/api/v1/projects/${projectId}/word-rules/order`,
+        payload: { linkIds: Array(1000).fill('not-a-uuid') },
+      });
+      expect(res.statusCode).toBe(400);
+      const body = res.json();
+      expect(body.error).toBe('Must be a valid UUID');
+      expect(body.details).toHaveLength(50);
+      expect(body.details[0]).toEqual({ path: 'linkIds.0', message: 'Must be a valid UUID' });
+      expect(body.details[49].path).toBe('linkIds.49');
     });
   });
 
