@@ -13,6 +13,7 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
+import type { NodeGraph } from '../../modules/node-engine/types.js';
 
 export const userRoleEnum = pgEnum('user_role', ['instance_admin', 'user']);
 
@@ -47,25 +48,7 @@ export const entityTypeEnum = pgEnum('entity_type', [
 
 export const changeTypeEnum = pgEnum('change_type', ['created', 'updated', 'deleted', 'cascade']);
 
-export interface NodeGraph {
-  nodes: GraphNode[];
-  edges: GraphEdge[];
-}
-
-export interface GraphNode {
-  id: string;
-  type: string;
-  position: { x: number; y: number };
-  data: Record<string, unknown>;
-}
-
-export interface GraphEdge {
-  id: string;
-  source: string;
-  sourceHandle: string;
-  target: string;
-  targetHandle: string;
-}
+export type { NodeGraph, GraphNode, GraphEdge } from '../../modules/node-engine/types.js';
 
 export const users = pgTable('users', {
   id: uuid('id').primaryKey().defaultRandom(),

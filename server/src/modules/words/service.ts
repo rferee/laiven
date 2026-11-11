@@ -9,7 +9,7 @@ import {
 import type { NodeGraph } from '../../db/schema/index.js';
 import { executeRule, executeBuilder } from '../node-engine/index.js';
 import { referenceName } from '../node-engine/coerce.js';
-import type { ExecutionContext } from '../node-engine/types.js';
+import type { ExecutionContext, VariableContext } from '../node-engine/types.js';
 import { createVersion } from '../versioning/service.js';
 import type { ChangeType } from '../versioning/service.js';
 import { notFound } from '../../utils/errors.js';
@@ -262,12 +262,6 @@ export interface ValidationResult {
   errors: ValidationIssue[];
   warnings: ValidationIssue[];
   ruleResults: RuleEvaluationResult[];
-}
-
-export interface VariableContext {
-  kind: 'constant' | 'array';
-  dataType: string;
-  items: unknown[];
 }
 
 export async function loadVariablesMap(

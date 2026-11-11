@@ -8,8 +8,7 @@ import { badRequest, conflict, isUniqueViolation, notFound } from '../../utils/e
 import { hashPassword, passwordSchema } from '../../utils/password.js';
 import { emailSchema, toPublicUser } from '../../utils/users.js';
 import { escapeLike, idParams, paginationQuery, requiredString } from '../../utils/validation.js';
-
-type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+import type { Transaction } from '../../utils/project-scope.js';
 
 const userRole = z.enum(['instance_admin', 'user'], { message: 'Invalid role. Must be: instance_admin or user' });
 
