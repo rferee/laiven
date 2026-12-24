@@ -8,7 +8,7 @@ RUN npm run build
 # Runs as a non-root user. Binding port 80 works because Docker sets
 # net.ipv4.ip_unprivileged_port_start=0 in containers, so the port deployments
 # publish does not change.
-FROM nginxinc/nginx-unprivileged:1.30-alpine
+FROM nginx/nginx-unprivileged:1.30-alpine
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/templates/default.conf.template
 # host:port of the API server, substituted into nginx.conf at container start.
